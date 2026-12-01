@@ -10,12 +10,10 @@
   httpun
   digestif.c
   base64
-  uri-sexp
   fastws
   core
   async
   logs-async
   faraday-async
   async-uri
-  ppx_trace
   camlzip))
