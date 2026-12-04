@@ -156,7 +156,7 @@ module ChunkSt = struct
     }
 end
 
-let%trace read_payload buf ~pos ~len ~(state : ChunkSt.t) ~w (st : St.t) =
+let read_payload buf ~pos ~len ~(state : ChunkSt.t) ~w (st : St.t) =
   let wanted_len = Bytes.length st.payload - st.pos in
   let will_read = min (len - state.consumed) wanted_len in
   Bigstring.To_bytes.blit
@@ -178,7 +178,7 @@ let%trace read_payload buf ~pos ~len ~(state : ChunkSt.t) ~w (st : St.t) =
     `Continue)
 ;;
 
-let%trace read_header _src buf ~pos ~len ~(state : ChunkSt.t) ~w =
+let read_header _src buf ~pos ~len ~(state : ChunkSt.t) ~w =
   match len - state.consumed with
   | 0 -> `Continue
   | 1 -> `Consumed (state.consumed, `Need 2)
@@ -209,7 +209,7 @@ let%trace read_header _src buf ~pos ~len ~(state : ChunkSt.t) ~w =
          `Continue))
 ;;
 
-let%trace handle_chunk src w =
+let handle_chunk src w =
   let state = { ChunkSt.current_header = None; consumed = 0 } in
   fun buf ~pos ~len ->
     let rec process_loop () =

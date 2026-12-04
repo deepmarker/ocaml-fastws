@@ -2,7 +2,7 @@
  (name fastws_async)
  (public_name fastws-async)
  (preprocess
-  (pps ppx_jane ppx_trace))
+  (pps ppx_jane))
  (foreign_stubs
   (language c)
   (names zlib_reset_stubs))

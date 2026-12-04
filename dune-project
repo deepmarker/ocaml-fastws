@@ -46,7 +46,6 @@
   faraday-async
   async-uri
   ppx_jane
-  ppx_trace
   (alcotest :with-test)
   (alcotest-async :with-test)
   (logs-async-reporter :with-test)))

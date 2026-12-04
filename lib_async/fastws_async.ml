@@ -47,7 +47,7 @@ module State = struct
   ;;
 end
 
-let%trace reassemble (st : State.t) (t : Frame.t) =
+let reassemble (st : State.t) (t : Frame.t) =
   match t, st.header with
   (* Erroneous cases *)
   | { header = { opcode; final = false; _ }; _ }, _ when Opcode.is_control opcode ->
@@ -299,7 +299,7 @@ let check_hdr_before_reassemble (st : State.t) { Frame.header; payload = _ } =
 
 exception Closing of Frame.t
 
-let%trace reassemble_and_process src st of_frame w2 ret t =
+let reassemble_and_process src st of_frame w2 ret t =
   match check_hdr_before_reassemble st t with
   | false ->
     raise (Closing (Frame.String.closef ~status:Status.ProtocolError "invalid header"))
