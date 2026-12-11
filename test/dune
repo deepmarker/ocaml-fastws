@@ -60,4 +60,12 @@
  (modules test_server)
  (preprocess
   (pps ppx_jane))
- (libraries core async fastws fastws-async alcotest alcotest-async))
+ (libraries
+  core
+  async
+  async-uri
+  httpun
+  fastws
+  fastws-async
+  alcotest
+  alcotest-async))

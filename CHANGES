@@ -1,6 +1,11 @@
 Unreleased
 ----------
 
+- A read that fails with an error the Async reader does not take for an end
+  of file (ECONNABORTED, EIO) now ends the connection's frame pipe, as an end
+  of file does. It used to raise past the pipe, which stayed open until the
+  next write failed, and the user heard nothing until then. TLS connections
+  were not affected: their reads already end the stream on any failure.
 - Add a server side: `Fastws_async.Server.accept` answers a WebSocket upgrade
   on a reader and writer (101 with the `Sec-WebSocket-Accept` proof, 426 for a
   version other than 13, 400 for anything else, head bounded to 16 KiB and 100

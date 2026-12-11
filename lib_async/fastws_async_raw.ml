@@ -290,12 +290,23 @@ let mk_r2 src r w =
      and this does not return. *)
   (* if w is closed, then [handle_chunk] will complete and [finally]
      below will be triggered. *)
-  (* handle chunk does not raise, will return [Stop ()] on read
-     error. *)
+  (* [handle_chunk] does not raise, but the read itself does when the
+     socket fails (a reset, an aborted connection), where a hang-up is a
+     plain end of file. Either ends the connection: the frame pipe closes
+     at once, as on end of file. Raising instead would leave the pipe open
+     ([close_on_exception:false]) until a write failed, and the user
+     would hear nothing of the dead connection until then. *)
   let handle_chunk = handle_chunk src w in
+  let read () =
+    Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk |> Deferred.ignore_m
+  in
   Monitor.protect
     ~finally:(fun () -> Async_uri.Chunk_reader.close r)
-    (fun () -> Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk |> Deferred.ignore_m)
+    (fun () ->
+       Monitor.try_with ~rest:`Log read
+       >>| function
+       | Ok () -> ()
+       | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn))
 ;;
 
 let mk_w2 ?monitor mask src w r =

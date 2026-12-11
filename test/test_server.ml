@@ -219,6 +219,34 @@ let pong_is_unmasked () =
   Writer.close w >>= fun () -> Tcp.Server.close server
 ;;
 
+(* A read that fails with an error Async's Reader does not count as an end
+   of file (EISDIR here; ECONNABORTED on a socket killed under the client).
+   The frame pipe must end as it does on an end of file. It used to raise past
+   the pipe, which then stayed open until a write failed. *)
+let read_error_ends_the_pipe () =
+  Reader.open_file "."
+  >>= fun reader ->
+  Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+  >>= fun (writer, _) ->
+  let conn =
+    Fastws_async.of_initialized
+      (Async_uri.Chunk_reader.of_reader reader)
+      writer
+      (Httpun.Headers.of_list [])
+      payload
+      text
+  in
+  Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read conn.r)
+  >>| fun r ->
+  check
+    bool
+    "the frame pipe ends at once"
+    true
+    (match r with
+     | `Result `Eof -> true
+     | `Result (`Ok _) | `Timeout -> false)
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -230,6 +258,7 @@ let () =
            ; test_case "RFC accept proof" `Quick rfc_accept_proof
            ; test_case "refusals" `Quick refusals
            ; test_case "pong is unmasked" `Quick pong_is_unmasked
+           ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
            ] )
        ]);
   never_returns (Scheduler.go ())
