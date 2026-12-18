@@ -8,10 +8,32 @@ open Async
 open Httpun
 open Fastws
 
-type ('r, 'w) t =
-  { r : 'r Pipe.Reader.t
-  ; w : 'w Pipe.Writer.t
+(** What a connection runs over, kept so that whoever holds the connection can
+    ask the kernel about its socket (its queues, round-trip time and
+    retransmits) and read what TLS negotiated. *)
+type transport =
+  { socket : ([ `Active ], Socket.Address.Inet.t) Socket.t
+  ; tls : Async_uri.Chunked.tls_info option
+        (** [None] for plain TCP, and for a TLS engine that does not report it. *)
   }
+
+(** A WebSocket connection: the frames the peer sent, as ['r], and what to send,
+    as ['w]. Abstract so that what a connection carries can grow without every
+    consumer being rewritten: read it through {!r}, {!w} and {!transport}. *)
+type ('r, 'w) t
+
+val r : ('r, _) t -> 'r Pipe.Reader.t
+val w : (_, 'w) t -> 'w Pipe.Writer.t
+
+(** The socket under the connection, when this module opened it: always for
+    {!connect_or_error} and {!connect_or_result}, and for {!connect} and
+    {!of_initialized} when given [?transport]. [None] for the connections a
+    {!Server} accepts, whose socket belongs to the TCP server. *)
+val transport : (_, _) t -> transport option
+
+(** A connection made of two pipes, for a test or a stand-in venue that has no
+    socket to speak of. *)
+val of_pipes : ?transport:transport -> 'r Pipe.Reader.t -> 'w Pipe.Writer.t -> ('r, 'w) t
 
 (** [max_idle] declares the connection dead when the peer's application has
     sent nothing -- no data, no application-level reply -- for that long,
@@ -33,6 +55,7 @@ type ('r, 'w) t =
 
 val of_initialized
   :  ?src:Logs.src
+  -> ?transport:transport
   -> ?on_pong:(Time_ns.t option -> unit)
        (** Called once for the first valid Close frame received from the peer,
       before the connection pipes are closed. It is not called for EOF or a
@@ -50,6 +73,7 @@ val of_initialized
 
 val connect
   :  ?src:Logs.src
+  -> ?transport:transport
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t

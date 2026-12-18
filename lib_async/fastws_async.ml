@@ -380,11 +380,19 @@ let mk_w3 (st : State.t) to_frame w2 =
     Deferred.unit)
 ;;
 
+type transport =
+  { socket : ([ `Active ], Socket.Address.Inet.t) Socket.t
+  ; tls : Async_uri.Chunked.tls_info option
+  }
+
 type ('r, 'w) t =
   { r : 'r Pipe.Reader.t
   ; w : 'w Pipe.Writer.t
+  ; transport : transport option
   }
 [@@deriving fields]
+
+let of_pipes ?transport r w = { r; w; transport }
 
 let default_log = Logs.Src.create "fastws.async"
 
@@ -393,7 +401,7 @@ let dec_of_exts exts =
   Option.map ~f:(Permessage_deflate.of_params `Client) params
 ;;
 
-let after_init ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame to_frame =
+let after_init ?transport ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame to_frame =
   let st = State.create ?dec ?on_pong ?on_close () in
   Option.iter hb ~f:(heartbeat src w2);
   Option.iter max_idle ~f:(fun span -> liveness src st span r2 w2);
@@ -405,11 +413,12 @@ let after_init ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame
    >>> fun () ->
    State.close st;
    Pipe.close w2);
-  Fields.create ~r:r3 ~w:w3
+  Fields.create ~r:r3 ~w:w3 ~transport
 ;;
 
 let connect
       ?(src = default_log)
+      ?transport
       ?on_pong
       ?on_close
       ?extra_headers
@@ -427,11 +436,24 @@ let connect
   connect ?extra_headers ?extensions ?protocols ?monitor src url r w
   >>|? fun (exts, r2, w2) ->
   let dec = dec_of_exts exts in
-  after_init ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame to_frame
+  after_init
+    ?transport
+    ?hb
+    ?max_idle
+    ?dec
+    ?on_pong
+    ?on_close
+    ?monitor
+    src
+    r2
+    w2
+    of_frame
+    to_frame
 ;;
 
 let of_initialized
       ?(src = default_log)
+      ?transport
       ?on_pong
       ?on_close
       ?monitor
@@ -446,7 +468,19 @@ let of_initialized
   let exts = get_extensions headers in
   let dec = dec_of_exts exts in
   let r2, w2 = of_initialized ?monitor src r w in
-  after_init ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame to_frame
+  after_init
+    ?transport
+    ?hb
+    ?max_idle
+    ?dec
+    ?on_pong
+    ?on_close
+    ?monitor
+    src
+    r2
+    w2
+    of_frame
+    to_frame
 ;;
 
 (* The server side of the opening handshake (RFC 6455, section 4.2): read the
@@ -702,7 +736,7 @@ let with_connection
     w
     of_frame
     to_frame
-  >>=? fun { r = r3; w = w3 } ->
+  >>=? fun { r = r3; w = w3; transport = _ } ->
   let finally () =
     (* Do closing stuff but do not report exn on this to avoid
          hiding cause of previous error or eat results. *)
@@ -769,9 +803,10 @@ let connect_or_result
       url
   =
   Async_uri.Chunked.connect url
-  >>= fun { r; w; _ } ->
+  >>= fun { s; tls; r; w } ->
   Monitor.try_with ~extract_exn:true (fun () ->
     connect
+      ~transport:{ socket = s; tls }
       ?on_pong
       ?on_close
       ?extra_headers
@@ -810,9 +845,10 @@ let connect_or_error
   let f () =
     Monitor.try_with ~extract_exn:true (fun () ->
       Async_uri.Chunked.connect ?timeout url
-      >>= fun { r; w; _ } ->
+      >>= fun { s; tls; r; w } ->
       Monitor.try_with ~extract_exn:true (fun () ->
         connect
+          ~transport:{ socket = s; tls }
           ?on_pong
           ?on_close
           ?extra_headers

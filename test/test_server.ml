@@ -21,12 +21,54 @@ let echo_server ?protocol () =
     text
     (fun _addr request conn ->
        targets := request.target :: !targets;
-       Pipe.transfer_id conn.r conn.w >>| fun () -> Ivar.fill_if_empty closed ())
+       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn) >>| fun () -> Ivar.fill_if_empty closed ())
   >>| fun server -> server, targets, closed
 ;;
 
 let url server path =
   Uri.make ~scheme:"ws" ~host:"127.0.0.1" ~port:(Tcp.Server.listening_on server) ~path ()
+;;
+
+(* The connection a client opens keeps the socket under it, so whoever holds
+   the connection can ask the kernel about it; the one a server accepts does
+   not own its socket, and says so. [of_pipes] builds a connection with
+   neither. *)
+let transport_is_kept () =
+  let server_side = Ivar.create () in
+  Fastws_async.Server.serve
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _addr _request conn ->
+       Ivar.fill_if_empty server_side (Option.is_some (Fastws_async.transport conn));
+       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
+  >>= fun server ->
+  Fastws_async.connect_or_error payload text (url server "/")
+  >>| Or_error.ok_exn
+  >>= fun conn ->
+  (match Fastws_async.transport conn with
+   | None -> fail "a client connection keeps its socket"
+   | Some { socket; tls } ->
+     let peer = Socket.getpeername socket in
+     check int "the socket is the one connected to the server"
+       (Tcp.Server.listening_on server)
+       (Socket.Address.Inet.port peer);
+     check bool "plain TCP has no TLS info" true (Option.is_none tls));
+  Pipe.write (Fastws_async.w conn) "ping"
+  >>= fun () ->
+  Pipe.read (Fastws_async.r conn)
+  >>= fun _ ->
+  Ivar.read server_side
+  >>= fun has_transport ->
+  check bool "an accepted connection has none" false has_transport;
+  let r, w = Pipe.create () in
+  let w' = Pipe.create_writer (fun _ -> Deferred.unit) in
+  check bool "of_pipes without a transport"
+    true
+    (Option.is_none (Fastws_async.transport (Fastws_async.of_pipes r w')));
+  Pipe.close w;
+  Pipe.close (Fastws_async.w conn);
+  Tcp.Server.close server
 ;;
 
 let echo_round_trip () =
@@ -35,9 +77,9 @@ let echo_round_trip () =
   Fastws_async.connect_or_error payload text (url server "/ws/v5/public")
   >>| Or_error.ok_exn
   >>= fun conn ->
-  Pipe.write conn.w "hello"
+  Pipe.write (Fastws_async.w conn) "hello"
   >>= fun () ->
-  Pipe.read conn.r
+  Pipe.read (Fastws_async.r conn)
   >>= fun reply ->
   check
     (option string)
@@ -47,7 +89,7 @@ let echo_round_trip () =
      | `Ok s -> Some s
      | `Eof -> None);
   check (list string) "the server saw the target" [ "/ws/v5/public" ] !targets;
-  Pipe.close conn.w;
+  Pipe.close (Fastws_async.w conn);
   Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) (Ivar.read closed)
   >>= fun r ->
   check
@@ -68,9 +110,9 @@ let many_frames () =
   >>= fun conn ->
   let n = 1_000 in
   let sent = List.init n ~f:(fun i -> String.make (i % 300) 'x' ^ Int.to_string i) in
-  Deferred.List.iter sent ~how:`Sequential ~f:(Pipe.write conn.w)
+  Deferred.List.iter sent ~how:`Sequential ~f:(Pipe.write (Fastws_async.w conn))
   >>= fun () ->
-  Pipe.read_exactly conn.r ~num_values:n
+  Pipe.read_exactly (Fastws_async.r conn) ~num_values:n
   >>= fun got ->
   let got =
     match got with
@@ -79,7 +121,7 @@ let many_frames () =
     | `Eof -> []
   in
   check (list string) "every frame, in order" sent got;
-  Pipe.close conn.w;
+  Pipe.close (Fastws_async.w conn);
   Tcp.Server.close server
 ;;
 
@@ -89,9 +131,9 @@ let subprotocol () =
   Fastws_async.connect_or_error ~protocols:[ "v1"; "v2" ] payload text (url server "/")
   >>| Or_error.ok_exn
   >>= fun conn ->
-  Pipe.write conn.w "ok"
+  Pipe.write (Fastws_async.w conn) "ok"
   >>= fun () ->
-  Pipe.read conn.r
+  Pipe.read (Fastws_async.r conn)
   >>= fun reply ->
   check
     bool
@@ -100,7 +142,7 @@ let subprotocol () =
     (match reply with
      | `Ok "ok" -> true
      | _ -> false);
-  Pipe.close conn.w;
+  Pipe.close (Fastws_async.w conn);
   Tcp.Server.close server
 ;;
 
@@ -236,7 +278,7 @@ let read_error_ends_the_pipe () =
       payload
       text
   in
-  Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read conn.r)
+  Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read (Fastws_async.r conn))
   >>| fun r ->
   check
     bool
@@ -253,6 +295,7 @@ let () =
        "fastws_server"
        [ ( "server"
          , [ test_case "echo round trip" `Quick echo_round_trip
+           ; test_case "transport is kept" `Quick transport_is_kept
            ; test_case "many frames" `Quick many_frames
            ; test_case "subprotocol" `Quick subprotocol
            ; test_case "RFC accept proof" `Quick rfc_accept_proof

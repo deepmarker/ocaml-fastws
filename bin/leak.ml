@@ -12,7 +12,7 @@ let url = Uri.make ~scheme:"https" ~host:"ftx.com" ~path:"ws/" ()
  *   | n ->
  *     Fastws_async.connect uri >>= function
  *     | Error _ -> failwith "fastws error"
- *     | Ok { r; w; _ } ->
+ *     | Ok conn -> (* Fastws_async.r conn, Fastws_async.w conn *)
  *       Pipe.close_read r ;
  *       Pipe.close w ;
  *       Logs_async.app (fun m -> m "inner %d" n) >>= fun _ ->

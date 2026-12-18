@@ -37,7 +37,7 @@ let with_peer ?hb ?max_idle f =
      draining is not being collected -- but makes an undrained pipe a
      misleading way to test the peer's behaviour. *)
   don't_wait_for (Pipe.iter_without_pushback from_client_r ~f:ignore);
-  don't_wait_for (Pipe.iter_without_pushback conn.Fastws_async.r ~f:ignore);
+  don't_wait_for (Pipe.iter_without_pushback (Fastws_async.r conn) ~f:ignore);
   let send frame =
     let buf = Faraday.create 256 in
     Fastws.Header.serialize buf frame.Fastws.Frame.header;
@@ -59,7 +59,7 @@ let with_peer ?hb ?max_idle f =
    an ordinary disconnect looks like and reconnects the same way. *)
 let silence_closes_the_connection () =
   with_peer ~max_idle:(span_of_ms 200) (fun conn ~send:_ ->
-    Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) (Pipe.closed conn.Fastws_async.r)
+    Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) (Pipe.closed (Fastws_async.r conn))
     >>| function
     | `Result () -> ()
     | `Timeout -> failwith "a silent peer left the connection open")
@@ -73,14 +73,14 @@ let silence_closes_the_connection () =
 let a_native_pong_is_not_liveness () =
   with_peer ~max_idle:(span_of_ms 300) (fun conn ~send ->
     Deferred.repeat_until_finished 20 (fun n ->
-      if Pipe.is_closed conn.Fastws_async.r || n = 0
+      if Pipe.is_closed (Fastws_async.r conn) || n = 0
       then return (`Finished ())
       else
         send (Fastws.Frame.String.pong "")
         >>= fun () ->
         Clock_ns.after (span_of_ms 100) >>| fun () -> `Repeat (n - 1))
     >>| fun () ->
-    if not (Pipe.is_closed conn.Fastws_async.r)
+    if not (Pipe.is_closed (Fastws_async.r conn))
     then failwith "pongs alone kept the connection alive")
 ;;
 
@@ -94,7 +94,7 @@ let application_traffic_keeps_it_alive () =
        than at the end, so the failure is reported where it happens instead of
        blocking the next [send]. *)
     Deferred.repeat_until_finished 14 (fun n ->
-      if Pipe.is_closed conn.Fastws_async.r
+      if Pipe.is_closed (Fastws_async.r conn)
       then failwith "a peer sending data was declared dead";
       if n = 0
       then return (`Finished ())

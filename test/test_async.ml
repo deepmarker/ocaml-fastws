@@ -29,7 +29,7 @@ let connect () =
   connect ~src url r w Fn.id Fn.id
   >>= function
   | Error e -> Error.raise (Raw.to_error e)
-  | Ok { r; w } -> connect_f r w
+  | Ok conn -> connect_f (Fastws_async.r conn) (Fastws_async.w conn)
 ;;
 
 let of_frame { Frame.payload; _ } = payload
@@ -39,7 +39,9 @@ let msg = "msg"
 let connect_ez () =
   Async_uri.Chunked.with_connection url (fun { r; w; _ } ->
     Fastws_async.Raw.to_or_error (Fastws_async.connect url r w of_frame to_frame)
-    >>=? fun { r; w; _ } ->
+    >>=? fun conn ->
+    let r = Fastws_async.r conn
+    and w = Fastws_async.w conn in
     Pipe.read r
     >>= fun _hello_frame ->
     Pipe.write w msg
@@ -99,7 +101,7 @@ let close_callback () =
   let peer_writer = Writer.create peer_output in
   let peer_reader = Reader.create peer_input in
   let received = Ivar.create () in
-  let { r; w } =
+  let conn =
     Fastws_async.of_initialized
       ~on_close:(Ivar.fill_if_empty received)
       (Async_uri.Chunk_reader.of_reader client_reader)
@@ -108,6 +110,8 @@ let close_callback () =
       Fn.id
       Fn.id
   in
+  let r = Fastws_async.r conn
+  and w = Fastws_async.w conn in
   let payload = close_payload 4009 "subscription limit" in
   let frame =
     Frame.String.close ~status:(Status.Unknown 4009, Some "subscription limit") ()

@@ -28,7 +28,7 @@ let () =
             (Fastws.Frame.String.textf "%s")
             (fun _addr request conn ->
                printf "connected: %s\n%!" request.target;
-               Pipe.transfer_id conn.r conn.w)
+               Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
           >>= fun (_ : (Socket.Address.Inet.t, int) Tcp.Server.t) ->
           printf "listening on %d\n%!" port;
           Deferred.never ()))

@@ -1,6 +1,17 @@
 Unreleased
 ----------
 
+- **Breaking:** `Fastws_async.t` is abstract. Read a connection with
+  `Fastws_async.r`, `Fastws_async.w` and `Fastws_async.transport` instead of
+  matching `{ r; w }`, and build one by hand with `Fastws_async.of_pipes`.
+  The record could not grow without breaking every caller that matched on it.
+- A connection keeps what it runs over: `Fastws_async.transport` returns the
+  TCP socket and the TLS parameters `Async_uri.Chunked.connect` negotiated,
+  for `connect_or_error` and `connect_or_result`, and for `connect` and
+  `of_initialized` when given `?transport`. It is `None` for a connection a
+  `Server` accepts, whose socket belongs to the TCP server. This lets the
+  holder ask the kernel about the socket (queues, round-trip time,
+  retransmits) without a second connection or a side channel.
 - A read that fails with an error the Async reader does not take for an end
   of file (ECONNABORTED, EIO) now ends the connection's frame pipe, as an end
   of file does. It used to raise past the pipe, which stayed open until the

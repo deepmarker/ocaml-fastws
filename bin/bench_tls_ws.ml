@@ -35,7 +35,7 @@ let on_conn ~burst ~lifetime _addr _conn r w =
   Fastws_async.Server.accept r w Fastws_async.of_frame_s Fastws_async.to_frame_s
   >>= function
   | Error _ -> Deferred.unit
-  | Ok (_request, { Fastws_async.w = out; _ }) -> stream_to out ~burst ~lifetime
+  | Ok (_request, conn) -> stream_to (Fastws_async.w conn) ~burst ~lifetime
 ;;
 
 let server ~dir ~port ~burst ~lifetime =
@@ -87,7 +87,7 @@ let snapshot msgs =
 let consume msgs frames = Pipe.iter_without_pushback frames ~f:(fun _ -> incr msgs)
 
 let start msgs = function
-  | Ok { Fastws_async.r; _ } -> don't_wait_for (consume msgs r)
+  | Ok conn -> don't_wait_for (consume msgs (Fastws_async.r conn))
   | Error _ -> failwith "websocket upgrade failed"
 ;;
 
@@ -131,7 +131,9 @@ let churn_once ~server_closes ~mode ~ca_file url =
   connect_one ~mode ~ca_file url
   >>= function
   | Error _ -> failwith "websocket upgrade failed"
-  | Ok { Fastws_async.r; w } ->
+  | Ok conn ->
+    let r = Fastws_async.r conn
+    and w = Fastws_async.w conn in
     (match server_closes with
      | true -> Pipe.iter_without_pushback r ~f:ignore
      | false -> Pipe.read_exactly r ~num_values:5 >>| ignore)
