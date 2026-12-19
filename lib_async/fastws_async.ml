@@ -790,6 +790,7 @@ let to_frame_s msg = Frame.String.textf "%s" msg
 
 let connect_or_result
       ?src
+      ?timeout
       ?on_pong
       ?on_close
       ?extra_headers
@@ -802,7 +803,7 @@ let connect_or_result
       to_frame
       url
   =
-  Async_uri.Chunked.connect url
+  Async_uri.Chunked.connect ?timeout url
   >>= fun { s; tls; r; w } ->
   Monitor.try_with ~extract_exn:true (fun () ->
     connect

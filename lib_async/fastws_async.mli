@@ -128,8 +128,12 @@ val with_connection'
 val of_frame_s : Frame.t -> string
 val to_frame_s : string -> Frame.t
 
+(** As {!connect_or_error}, but the failure stays a value the caller can read:
+    a worker that paces its dials per IP reads a venue's 429 or 418 from it.
+    [timeout] bounds the TCP and TLS connect, as in {!connect_or_error}. *)
 val connect_or_result
   :  ?src:Logs.src
+  -> ?timeout:Time_ns.Span.t
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
