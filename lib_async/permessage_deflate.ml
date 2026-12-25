@@ -7,6 +7,7 @@ module Lo = (val Logs.src_log src : Logs.LOG)
 external inflate_reset : Zlib.stream -> unit = "fastws_inflate_reset"
 external deflate_reset : Zlib.stream -> unit = "fastws_deflate_reset"
 external inflate_continue : Zlib.stream -> unit = "fastws_inflate_continue"
+external is_between_blocks : Zlib.stream -> bool = "fastws_inflate_is_between_blocks"
 
 external deflate_set_window
   :  Zlib.stream
@@ -199,6 +200,7 @@ let flush_marker = "\x00\x00\xff\xff"
 
 exception Over_max_size
 
+(* Whether a final block ended with [input]. *)
 let inflate_all t ~max_size input =
   let stream = force t.inflate in
   let len = String.length input in
@@ -222,10 +224,11 @@ let inflate_all t ~max_size input =
     if t.filled > max_size then raise Over_max_size;
     if ended then inflate_continue stream;
     let pos = pos + used in
-    if pos < len || produced = room
+    if pos < len || (produced = room && not ended)
     then (
       if used = 0 && produced = 0 && not ended then failwith "decompression stalled";
       go pos)
+    else ended
   in
   go 0
 ;;
@@ -234,20 +237,33 @@ type error =
   | Too_big
   | Corrupt of string
 
-let decompress t ~max_size compressed =
-  t.filled <- 0;
-  match
-    inflate_all t ~max_size compressed;
-    inflate_all t ~max_size flush_marker;
-    if t.reset_inflate then inflate_reset (force t.inflate)
-  with
-  | () -> Ok (take_output t ~len:t.filled)
-  | exception Over_max_size ->
-    clear_output t;
-    Error Too_big
-  | exception (Zlib.Error (_, msg) | Failure msg) ->
-    clear_output t;
-    Error (Corrupt msg)
+(* The blocks of a message must be whole. What is left of one would be taken for
+   the start of the next message. *)
+let inflate_message t ~max_size compressed =
+  let is_whole =
+    inflate_all t ~max_size compressed
+    || inflate_all t ~max_size flush_marker
+    || is_between_blocks (force t.inflate)
+  in
+  if not is_whole then failwith "a block is cut short";
+  if t.reset_inflate then inflate_reset (force t.inflate)
+;;
+
+let decompress t ~max_size = function
+  (* An empty message is one byte (RFC 7692, section 7.2.3.6), but a peer whose
+     zlib has nothing new to flush may send none. zlib is not told: the marker
+     alone is not a whole block. *)
+  | "" -> Ok ""
+  | compressed ->
+    t.filled <- 0;
+    (match inflate_message t ~max_size compressed with
+     | () -> Ok (take_output t ~len:t.filled)
+     | exception Over_max_size ->
+       clear_output t;
+       Error Too_big
+     | exception (Zlib.Error (_, msg) | Failure msg) ->
+       clear_output t;
+       Error (Corrupt msg))
 ;;
 
 let deflate_all t input =

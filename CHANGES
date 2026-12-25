@@ -12,7 +12,8 @@ Fixed:
   same in every process. They come from the system's (`getentropy`).
 - A few hundred kilobytes of compressed data could fill the memory.
 - `permessage-deflate`: an empty message, repeated, broke the compression
-  context; a final deflate block was an error.
+  context; a final deflate block was an error; a message that did not end as
+  the RFC wants broke the next one.
 - What a peer sends is escaped in logs.
 
 Earlier in this release:

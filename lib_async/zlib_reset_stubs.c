@@ -30,6 +30,13 @@ CAMLprim value fastws_inflate_continue(value stream) {
   return Val_unit;
 }
 
+/* Whether inflate() stopped right behind a block: bit 7 of [data_type] says so,
+   and the low six count the bits of the last byte it has not used. */
+CAMLprim value fastws_inflate_is_between_blocks(value stream) {
+  int state = ZStream_val(stream)->data_type;
+  return Val_bool((state & 128) != 0 && (state & 63) == 0);
+}
+
 /* Restart a fresh stream with a window of [bits], which camlzip fixes at 15. */
 CAMLprim value fastws_deflate_set_window(value stream, value level, value bits) {
   z_streamp zs = ZStream_val(stream);

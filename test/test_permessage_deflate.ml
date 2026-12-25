@@ -76,6 +76,24 @@ let rfc_examples () =
   check string "an empty message" "" (decompress t (of_hex "00"))
 ;;
 
+(* What does not end as the RFC wants. A message is taken when it is clear what it
+   is, and refused when it is not. Either way it does not spoil the next one. *)
+let odd_ends () =
+  let hello = "f248cdc9c90700" in
+  let taken what expected bytes =
+    let t = create `Client [] in
+    check string what expected (decompress t (of_hex bytes));
+    check string ("after " ^ what) "Hello" (decompress t (of_hex hello))
+  in
+  taken "no byte at all" "" "";
+  taken "a final block, and nothing behind" "Hello" "f348cdc9c90700";
+  let refused what bytes =
+    check string what "<corrupt>" (decompress (create `Client []) (of_hex bytes))
+  in
+  refused "a stored block without its last byte" "000100feff";
+  refused "a block without its end" "f248cdc9c9"
+;;
+
 (* Each of these blocks is two bytes and yields nothing. Carrying the window over
    by copying it took 32 KiB twice for each: half a second for a megabyte, during
    which no other connection was served. *)
@@ -157,6 +175,7 @@ let () =
     [ "round trip", round_trips
     ; ( "RFC 7692"
       , [ test_case "examples" `Quick rfc_examples
+        ; test_case "odd ends" `Quick odd_ends
         ; test_case "empty final blocks" `Quick empty_final_blocks
         ; test_case "limits" `Quick limits
         ; test_case "a refused message frees its memory" `Quick refusal_frees
