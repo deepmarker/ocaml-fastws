@@ -16,6 +16,7 @@ Behaviour to watch when upgrading:
   used to be closed at once, losing what was still queued.
 - Closing `r` alone closes the connection. Any end of the connection closes `w`,
   including an end of file.
+- A Close frame that the user writes closes `w`. What followed it was still sent.
 - `connect_or_result ?timeout` bounds the whole attempt, and gives `` `Timeout ``.
   The TCP and the TLS connection had that long each, and raised.
 - `Server.accept` and `Server.serve` require one `Host` header.
@@ -41,6 +42,8 @@ Fixed:
 - A pong of eight bytes that did not answer one of our pings could raise, or
   report a round trip of centuries.
 - Messages received before the peer's Close frame, and not yet read, were lost.
+- An exception raised by the function that makes a frame went to whoever had made
+  the connection. It goes to `?monitor`, as for the function that takes one.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.

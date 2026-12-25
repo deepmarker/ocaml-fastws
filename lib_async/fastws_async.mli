@@ -32,7 +32,12 @@ type transport =
     answered with its own, or five seconds later.
 
     {b When the connection ends, for whatever reason, both pipes close.} What
-    the peer had sent before can still be read from {!r}. *)
+    the peer had sent before can still be read from {!r}.
+
+    {b Keep reading {!r}}, even to ignore what comes. While a message waits there
+    nothing more is read from the socket, so that a ping, a Close frame or the
+    peer hanging up go unseen until it is taken. [hb] or [max_idle], below, bound
+    that time. *)
 type ('r, 'w) t
 
 val r : ('r, _) t -> 'r Pipe.Reader.t
@@ -78,6 +83,9 @@ val close : (_, _) t -> unit
     sent nothing -- no data, no application-level reply -- for that long,
     closing both pipes so the caller sees an ordinary disconnect and
     reconnects.
+
+    A user that does not read {!r} for that long has the same effect: a feed that
+    nobody reads is not being collected.
 
     A connection whose peer has gone away does not fail on its own. Writes
     still succeed into the kernel's send buffer, and the error only arrives
