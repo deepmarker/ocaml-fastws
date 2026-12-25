@@ -894,6 +894,21 @@ let unwritable_answer () =
   Tcp.Server.close server
 ;;
 
+let slow_authorization () =
+  Fastws_async.Server.serve
+    ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
+    ~authorize:(fun _ -> Deferred.never ())
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ _ -> Deferred.unit)
+  >>= fun server ->
+  within "the refusal" (status server (upgrade ()))
+  >>= fun line ->
+  check string "told so" "HTTP/1.1 503 Service Unavailable" line;
+  Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -912,6 +927,7 @@ let () =
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "slow handshake" `Quick slow_handshake
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
+           ; test_case "slow authorization" `Quick slow_authorization
            ; test_case "an answer that cannot be written" `Quick unwritable_answer
            ; test_case "a verdict is kept" `Quick verdict_is_kept
            ; test_case "a Close the user writes" `Quick user_writes_a_close

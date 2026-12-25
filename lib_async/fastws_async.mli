@@ -259,7 +259,9 @@ module Server : sig
       {b Anyone can connect until [authorize] says otherwise}, a web page the
       user of a browser happens to visit included: browsers do not apply the
       same-origin policy to WebSockets, and send the cookies along. It is the
-      place to check the [Origin], and the credentials if there are any.
+      place to check the [Origin], and the credentials if there are any. It has
+      what is left of [handshake_timeout] to answer, and the client gets a 503
+      after that.
 
       [protocol] picks one of the subprotocols the client offered, in the
       order offered; by default none is.

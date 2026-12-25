@@ -590,8 +590,9 @@ module Server = struct
         of_frame
         to_frame
     in
-    let head = Http_head.read ~max_bytes:max_head_bytes r in
-    Clock_ns.with_timeout handshake_timeout head
+    let deadline = Time_ns.add (Time_ns.now ()) handshake_timeout in
+    let in_time d = Clock_ns.with_timeout (Time_ns.diff deadline (Time_ns.now ())) d in
+    in_time (Http_head.read ~max_bytes:max_head_bytes r)
     >>= function
     | `Timeout ->
       refuse
@@ -609,10 +610,15 @@ module Server = struct
            ~headers:[ "Sec-WebSocket-Version", "13" ]
            (Error.of_string "unsupported Sec-WebSocket-Version")
        | Ok ((request, _) as checked) ->
-         authorize request
+         in_time (authorize request)
          >>= (function
-          | Error why -> refuse w ~status:"403 Forbidden" why
-          | Ok () -> upgrade ~protocol ~extra_headers ~connection w checked))
+          | `Timeout ->
+            refuse
+              w
+              ~status:"503 Service Unavailable"
+              (Error.of_string "no authorization in time")
+          | `Result (Error why) -> refuse w ~status:"403 Forbidden" why
+          | `Result (Ok ()) -> upgrade ~protocol ~extra_headers ~connection w checked))
   ;;
 
   (* Accepting one connection more than the process may have open files raises,
