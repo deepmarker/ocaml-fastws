@@ -873,6 +873,27 @@ let separate_reader () =
   >>= fun () -> Writer.close peer_out >>= fun () -> Fd.close peer_in
 ;;
 
+(* A header the application got wrong: the client is told, and so is the
+   application. *)
+let unwritable_answer () =
+  let refused = Ivar.create () in
+  Fastws_async.Server.serve
+    ~extra_headers:[ "X", "a\r\nInjected: 1" ]
+    ~on_refused:(fun _ e -> Ivar.fill_if_empty refused (Error.to_string_hum e))
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ _ -> Deferred.unit)
+  >>= fun server ->
+  status server (upgrade ())
+  >>= fun line ->
+  check string "the client" "HTTP/1.1 500 Internal Server Error" line;
+  within "the application" (Ivar.read refused)
+  >>= fun why ->
+  check bool "names the line" true (String.is_substring why ~substring:"Injected");
+  Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -891,6 +912,7 @@ let () =
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "slow handshake" `Quick slow_handshake
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
+           ; test_case "an answer that cannot be written" `Quick unwritable_answer
            ; test_case "a verdict is kept" `Quick verdict_is_kept
            ; test_case "a Close the user writes" `Quick user_writes_a_close
            ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer

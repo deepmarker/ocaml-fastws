@@ -471,17 +471,10 @@ module Server = struct
   let max_head_bytes = 16 * 1024
   let default_handshake_timeout = Time_ns.Span.of_int_sec 10
 
-  (* An answer is all the application's, except for what it repeats of the
-     request, which [Http_head] has checked. *)
   let write_response w ~status ~headers =
-    let head =
-      { Http_head.first_line = "HTTP/1.1 " ^ status
-      ; headers = Httpun.Headers.of_list headers
-      }
-    in
-    match Http_head.write w head with
-    | Ok () -> ()
-    | Error why -> invalid_arg ("Fastws_async.Server: " ^ why)
+    Http_head.write
+      w
+      { first_line = "HTTP/1.1 " ^ status; headers = Httpun.Headers.of_list headers }
   ;;
 
   (* A refused request is answered, not dropped: a client learns why. *)
@@ -492,7 +485,8 @@ module Server = struct
       write_response
         w
         ~status
-        ~headers:(headers @ [ "Content-Length", "0"; "Connection", "close" ]);
+        ~headers:(headers @ [ "Content-Length", "0"; "Connection", "close" ])
+      |> Result.ok_or_failwith;
       (* The client may be gone, and what it does not take is never flushed. *)
       Writer.flushed_or_failed_unit w >>| fun () -> Error error)
   ;;
@@ -541,21 +535,26 @@ module Server = struct
     { target; headers }, key
   ;;
 
-  (* The 101 and the connection behind it. *)
+  (* The 101 and the connection behind it. The application chose some of its
+     headers, and may have chosen one that cannot be written. *)
   let upgrade ~protocol ~extra_headers ~connection w (request, key) =
     let subprotocol = protocol (tokens request.headers "sec-websocket-protocol") in
-    write_response
-      w
-      ~status:"101 Switching Protocols"
-      ~headers:
-        ([ "Upgrade", "websocket"
-         ; "Connection", "Upgrade"
-         ; "Sec-WebSocket-Accept", accept_proof key
-         ]
-         @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
-           [ "Sec-WebSocket-Protocol", p ])
-         @ extra_headers);
-    request, connection ()
+    let response =
+      write_response
+        w
+        ~status:"101 Switching Protocols"
+        ~headers:
+          ([ "Upgrade", "websocket"
+           ; "Connection", "Upgrade"
+           ; "Sec-WebSocket-Accept", accept_proof key
+           ]
+           @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
+             [ "Sec-WebSocket-Protocol", p ])
+           @ extra_headers)
+    in
+    match response with
+    | Ok () -> Deferred.Or_error.return (request, connection ())
+    | Error why -> refuse w ~status:"500 Internal Server Error" (Error.of_string why)
   ;;
 
   let accept
@@ -613,9 +612,7 @@ module Server = struct
          authorize request
          >>= (function
           | Error why -> refuse w ~status:"403 Forbidden" why
-          | Ok () ->
-            upgrade ~protocol ~extra_headers ~connection w checked
-            |> Deferred.Or_error.return))
+          | Ok () -> upgrade ~protocol ~extra_headers ~connection w checked))
   ;;
 
   (* Accepting one connection more than the process may have open files raises,

@@ -252,7 +252,8 @@ module Server : sig
       101 and the connection on success; 426 (with the supported version) for
       a [Sec-WebSocket-Version] other than 13; 408 when the request is not
       complete after [handshake_timeout], 10 s by default; 403 when [authorize]
-      returns an error; 400 for anything else that is not an upgrade request.
+      returns an error; 500 when [extra_headers] or [protocol] gives a control
+      character; 400 for anything else that is not an upgrade request.
       The request head is bounded (16 KiB).
 
       {b Anyone can connect until [authorize] says otherwise}, a web page the
