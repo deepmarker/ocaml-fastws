@@ -51,10 +51,10 @@ let main () =
     Fastws_async.of_frame_s
     Fastws_async.to_frame_s
     (Uri.of_string "wss://ws.okx.com:8443/ws/v5/public")
-  >>=? fun { r; w } ->
-  Pipe.write_without_pushback w
+  >>=? fun conn ->
+  Pipe.write_without_pushback (Fastws_async.w conn)
     {|{"op":"subscribe","args":[{"channel":"tickers","instId":"BTC-USDT"}]}|};
-  Pipe.iter_without_pushback r ~f:print_endline |> Deferred.ok
+  Pipe.iter_without_pushback (Fastws_async.r conn) ~f:print_endline |> Deferred.ok
 ```
 
 `of_frame_s` and `to_frame_s` read payloads as strings and send strings as
@@ -75,7 +75,7 @@ let main () =
     Fastws_async.to_frame_s
     (fun _addr request conn ->
        printf "connected: %s\n%!" request.target;
-       Pipe.transfer_id conn.r conn.w)
+       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
   >>= fun _server -> Deferred.never ()
 ```
 
