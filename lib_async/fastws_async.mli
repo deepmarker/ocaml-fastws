@@ -76,7 +76,9 @@ val close : (_, _) t -> unit
     or a locally initiated close.
 
     [monitor] gets the exceptions of the functions given here, which end the
-    connection, and those of the socket.
+    connection, and those of the socket. What such a function starts and that
+    fails later goes to the monitor the connection was made in, and does not end
+    it.
 
     [hb] sends a ping that often.
 

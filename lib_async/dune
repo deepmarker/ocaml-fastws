@@ -14,6 +14,6 @@
   core
   core_unix
   async
-  logs-async
+  logs
   async-uri
   camlzip))

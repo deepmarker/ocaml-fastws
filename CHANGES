@@ -22,9 +22,9 @@ Behaviour to watch when upgrading:
 - `Server.accept` and `Server.serve` give a client ten seconds to complete its
   request (408), and require one `Host` header. `serve` limits connections to
   three quarters of the process's limit on open files, and 10 000 at most as before.
-- **Breaking:** `Fastws_async.For_testing` is gone. In `Fastws_async.Raw`,
-  `connect` and `of_initialized` take other arguments, and their reader carries
-  whole messages or a protocol violation.
+- **Breaking:** `Fastws_async.For_testing` is gone. `Fastws_async.Raw` only does
+  the handshake: `Raw.connect` returns the compression agreed on instead of
+  pipes, and `Raw.of_initialized` is gone.
 
 Fixed:
 
@@ -57,8 +57,10 @@ Fixed:
 
 Faster:
 
-- Messages written together are sent together, up to 32 at a time, instead of
-  with a system call each.
+- A message goes from the socket to `r`, and from `w` to the socket, without the
+  pipe of frames there was in between.
+- Messages written together are sent together, instead of with a system call
+  each.
 - A server sends a payload without copying it into a frame first, which for
   large messages cost mostly garbage collection. Masking takes 32 bytes a step.
 - A client gets the masking keys of 64 frames with one system call, not one for
