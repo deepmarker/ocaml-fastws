@@ -691,6 +691,57 @@ let sending_failure () =
   within "the other side's end" (Ivar.read closed) >>= fun () -> Tcp.Server.close server
 ;;
 
+let user_writes_a_close () =
+  Fastws_async.Server.serve
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    Fn.id
+    (fun _ _ conn ->
+       let w = Fastws_async.w conn in
+       Pipe.write_without_pushback w (text "one");
+       Pipe.write_without_pushback
+         w
+         (Fastws.Frame.String.close ~status:(Fastws.Status.GoingAway, None) ());
+       Pipe.closed w)
+  >>= fun server ->
+  let closed = Ivar.create () in
+  Fastws_async.connect_or_error
+    ~on_close:(Ivar.fill_exn closed)
+    payload
+    text
+    (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  within "the messages" (Pipe.to_list (Fastws_async.r conn))
+  >>= fun got ->
+  check (list string) "what came before" [ "one" ] got;
+  within "the Close" (Ivar.read closed)
+  >>= fun { code; _ } ->
+  check (option int) "with its status" (Some 1001) code;
+  Tcp.Server.close server
+;;
+
+(* The handler above ends when [w] closes, not when the peer has answered. *)
+let user_close_ends_the_writer () =
+  let ended = Ivar.create () in
+  Fastws_async.Server.serve
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    Fn.id
+    (fun _ _ conn ->
+       let w = Fastws_async.w conn in
+       Pipe.write_without_pushback w (Fastws.Frame.String.close ());
+       Pipe.closed w >>| Ivar.fill_if_empty ended)
+  >>= fun server ->
+  Tcp.connect
+    (Tcp.Where_to_connect.of_host_and_port
+       (Host_and_port.create ~host:"127.0.0.1" ~port:(Tcp.Server.listening_on server)))
+  >>= fun (_, _, w) ->
+  Writer.write w (upgrade ());
+  within "the end of w" (Ivar.read ended)
+  >>= fun () -> Writer.close w >>= fun () -> Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -707,6 +758,8 @@ let () =
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
+           ; test_case "a Close the user writes" `Quick user_writes_a_close
+           ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer

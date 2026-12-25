@@ -267,8 +267,14 @@ let write_loop to_frame ?deflate ~from_user ~w2 () =
     | None -> to_frame
     | Some deflate -> fun x -> compress deflate (to_frame x)
   in
+  (* Nothing follows a Close frame: when the user writes one, that closes [w]. *)
+  let to_last_frame x =
+    let frame = to_frame x in
+    if Frame.is_close frame then Pipe.close_read from_user;
+    frame
+  in
   let closing_handshake =
-    Pipe.transfer from_user w2 ~f:to_frame
+    Pipe.transfer from_user w2 ~f:to_last_frame
     >>= fun () ->
     Pipe.write_without_pushback_if_open w2 (Frame.String.close ());
     Pipe.closed w2
