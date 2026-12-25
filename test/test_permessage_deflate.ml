@@ -76,6 +76,20 @@ let rfc_examples () =
   check string "an empty message" "" (decompress t (of_hex "00"))
 ;;
 
+(* Each of these blocks is two bytes and yields nothing. Carrying the window over
+   by copying it took 32 KiB twice for each: half a second for a megabyte, during
+   which no other connection was served. *)
+let empty_final_blocks () =
+  let t = create `Client [] in
+  let window = String.init 40_000 ~f:(fun i -> Char.of_int_exn (i * i % 251)) in
+  check string "fills the window" window (decompress t (Deflate.compress t window));
+  let blocks = String.concat (List.init 500_000 ~f:(fun _ -> "\x03\x00")) ^ "\x00" in
+  let before = Stdlib.Sys.time () in
+  check string "nothing" "" (decompress t blocks);
+  check bool "at little cost" true (Float.( < ) (Stdlib.Sys.time () -. before) 0.2);
+  check string "and the window is kept" window (decompress t (Deflate.compress t window))
+;;
+
 let limits () =
   let t = create `Client [] in
   let bomb = Deflate.compress t (String.make 1_000_000 'a') in
@@ -131,6 +145,7 @@ let () =
     [ "round trip", round_trips
     ; ( "RFC 7692"
       , [ test_case "examples" `Quick rfc_examples
+        ; test_case "empty final blocks" `Quick empty_final_blocks
         ; test_case "limits" `Quick limits
         ; test_case "negotiation" `Quick negotiation
         ] )
