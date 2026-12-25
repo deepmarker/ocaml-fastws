@@ -18,6 +18,10 @@ module Log_async = (val Logs_async.src_log src : Logs_async.LOG)
 
 let endpoint url path query = Uri.with_query' (Uri.with_path url path) query
 
+(* Offering to have our window limited is what lets the suite test it: cases
+   13.3 to 13.6. *)
+let extensions = [ "permessage-deflate", None; "client_max_window_bits", None ]
+
 (* Every case is run on its own connection, and a case that fails does so by
    killing that connection -- which is the point of most of them. So errors are
    logged and swallowed: the run has to reach [updateReports] or there is no
@@ -25,13 +29,9 @@ let endpoint url path query = Uri.with_query' (Uri.with_path url path) query
 let with_ws url f =
   let run () =
     Async_uri.Chunked.with_connection url (fun { r; w; _ } ->
-      Fastws_async.with_connection ~src url r w Fn.id Fn.id f)
+      Fastws_async.with_connection' ~src ~extensions url r w Fn.id Fn.id f)
   in
-  Monitor.try_with ~extract_exn:true run
-  >>= function
-  | Error exn -> return (Or_error.of_exn exn)
-  | Ok (Error _) -> return (Or_error.error_string "connection failed")
-  | Ok (Ok v) -> return (Ok v)
+  Monitor.try_with_join_or_error ~extract_exn:true run
 ;;
 
 (* /getCaseCount answers with a single text frame holding the number, then

@@ -25,10 +25,9 @@ connection that looks alive but delivers nothing is the failure that matters.
   when the feed behind it has stopped. Without this, a dead peer can look
   connected for about fifteen minutes on Linux, until TCP gives up
   retransmitting.
-- **Strict protocol checks.** Invalid close frames, reserved bits without a
-  negotiated extension, and fragmented control frames fail the connection
-  with 1002, as the RFC requires. `bin/wstest` runs the [Autobahn] test
-  suite against the client.
+- **Strict protocol checks.** The client and the server pass all 517 cases of
+  the [Autobahn] test suite, strictly: a violation fails the connection as soon
+  as it can be known, after the messages that came before it.
 
 ## Packages
 
@@ -110,6 +109,18 @@ What only the application can do:
 ```sh
 dune build @install @runtest
 ```
+
+## Autobahn test suite
+
+```sh
+make autobahn
+autobahn/run.sh server '9.*'   # some cases only
+```
+
+It needs docker and jq. A full run takes a few minutes for each side, four
+parts at a time; `JOBS` changes that. Any case that is not strictly passed is a
+failure, except the three for which the suite defines no right answer. The
+reports are in `autobahn/_reports`.
 
 ## Benchmarking permessage-deflate
 
