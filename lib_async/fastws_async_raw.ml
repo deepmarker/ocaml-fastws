@@ -92,27 +92,18 @@ let accept_proof key =
 ;;
 
 (* The compression a server's answer agrees to, if any. It may only accept what
-   was offered, and only limit the client's window if the client said it
-   could be (RFC 6455, section 4.1; RFC 7692, section 7.1.2.2). *)
-let agreed_deflate ~offer (headers : Headers.t) =
-  let is_offered name = List.Assoc.mem offer name ~equal:String.Caseless.equal in
-  let limits_window =
-    List.exists ~f:(fun (name, _) -> String.Caseless.equal name "client_max_window_bits")
-  in
+   was offered (RFC 6455, section 4.1). *)
+let agreed_deflate ~offers (headers : Headers.t) =
   match get_extensions headers with
   | [] -> Ok None
-  | [ (name, params) ]
-    when String.Caseless.equal name Permessage_deflate.extension_name && is_offered name
-    ->
-    if limits_window params && not (is_offered "client_max_window_bits")
-    then Error "the server limits a window that was not offered"
-    else Result.map (Permessage_deflate.of_params `Client params) ~f:Option.some
+  | [ (name, params) ] when String.Caseless.equal name Permessage_deflate.extension_name
+    -> Result.map (Permessage_deflate.of_answer ~offers params) ~f:Option.some
   | _ -> Error "the server accepts an extension that was not offered"
 ;;
 
 (* What a client must check before it takes the connection for a WebSocket
    (RFC 6455, section 4.1). *)
-let check_response ~nonce ~offer ~protocols (r : Response.t) =
+let check_response ~nonce ~offers ~protocols (r : Response.t) =
   let check ok why = if ok then Ok () else Error why in
   let open Result.Let_syntax in
   let%bind () =
@@ -142,7 +133,7 @@ let check_response ~nonce ~offer ~protocols (r : Response.t) =
         (List.mem protocols protocol ~equal:String.equal)
         "a subprotocol that was not offered"
   in
-  agreed_deflate ~offer r.headers
+  agreed_deflate ~offers r.headers
 ;;
 
 (* A server that never ends its response head must not fill the memory. *)
@@ -169,12 +160,12 @@ let parse_response ({ first_line; headers } : Http_head.t) =
   | _ -> malformed ()
 ;;
 
-let check_answer src ~nonce ~offer ~protocols (r : Response.t) =
+let check_answer src ~nonce ~offers ~protocols (r : Response.t) =
   let pp ppf (r : Response.t) =
     Response.pp_hum ppf { r with headers = Headers.remove r.headers "set-cookie" }
   in
   Logs.debug ~src (fun m -> m "%a" pp r);
-  match check_response ~nonce ~offer ~protocols r with
+  match check_response ~nonce ~offers ~protocols r with
   | Ok deflate -> Ok deflate
   | Error why ->
     Logs.err ~src (fun m -> m "Invalid response (%s) %a" why pp r);
@@ -221,7 +212,7 @@ let handshake
      | Error why -> Error (`Connection_error (`Malformed_response why))
      | Ok r ->
        let protocols = Option.value protocols ~default:[] in
-       check_answer src ~nonce ~offer:extensions ~protocols r)
+       check_answer src ~nonce ~offers:(get_extensions headers) ~protocols r)
 ;;
 
 let write_iovecs src w iovecs =

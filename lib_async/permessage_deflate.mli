@@ -17,6 +17,10 @@ val accept : (string * params) list -> params option
     that zlib cannot honour. *)
 val of_params : [ `Client | `Server ] -> params -> (t, string) Result.t
 
+(** What a client takes from the answer's parameters, or why it refuses them:
+    they must keep to one of the [offers] it sent. *)
+val of_answer : offers:(string * params) list -> params -> (t, string) Result.t
+
 (** Free zlib's memory now rather than when the collector finds out. [t] must
     not be used afterwards. *)
 val close : t -> unit

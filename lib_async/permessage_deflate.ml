@@ -158,6 +158,41 @@ let of_params role params =
   Result.bind (Agreement.of_params ~is_offer:false params) ~f:(of_agreement role)
 ;;
 
+(* Whether the answer keeps to the offer (RFC 7692, section 7.1). A server must not
+   limit our window when we did not offer that it may, but it is not one of the
+   answers a client must fail on, and it costs nothing to respect. *)
+let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
+  let server_window_fits =
+    match offer.server_max_window_bits, answer.server_max_window_bits with
+    | None, _ -> true
+    | Some _, None -> false
+    | Some limit, Some bits -> bits <= limit
+  in
+  server_window_fits
+  && (answer.server_no_context_takeover || not offer.server_no_context_takeover)
+;;
+
+(* The value of an offered [client_max_window_bits] is a promise: the client
+   uses no larger window, even if the answer allows one, or says nothing (section
+   7.1.2.2). *)
+let of_answer ~offers params =
+  let open Result.Let_syntax in
+  let%bind answer = Agreement.of_params ~is_offer:false params in
+  let accepted (name, params) =
+    match Agreement.of_params ~is_offer:true params with
+    | Ok offer when String.Caseless.equal name extension_name && keeps_to offer answer ->
+      Some offer.client_max_window_bits
+    | Ok _ | Error _ -> None
+  in
+  match List.find_map offers ~f:accepted with
+  | None -> Error (extension_name ^ ": the answer matches no offer")
+  | Some offered ->
+    let client_max_window_bits =
+      Option.merge offered answer.client_max_window_bits ~f:Int.min
+    in
+    of_agreement `Client { answer with client_max_window_bits }
+;;
+
 let end_stream stream end_ =
   if Lazy.is_val stream
   then (

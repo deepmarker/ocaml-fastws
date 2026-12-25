@@ -392,6 +392,32 @@ let split_answer () =
 
 (* What a client may get instead of an answer. All are errors, none raises, and
    none leaves its socket behind. *)
+(* The offer that counts is the one on the wire. *)
+let limited_offer () =
+  let extensions = [ "permessage-deflate", None; "server_max_window_bits", Some "10" ] in
+  let check_answer (params, expected) =
+    raw_server (fun w answer ->
+      Writer.write
+        w
+        (String.chop_suffix_exn answer ~suffix:"\r\n"
+         ^ sprintf "Sec-WebSocket-Extensions: permessage-deflate%s\r\n\r\n" params))
+    >>= fun (server, _) ->
+    Fastws_async.connect_or_error ~extensions payload text (url server "/")
+    >>= fun result ->
+    Result.iter result ~f:Fastws_async.close;
+    check bool ("answer" ^ params) expected (Or_error.is_ok result);
+    Tcp.Server.close server
+  in
+  Deferred.List.iter
+    ~how:`Sequential
+    [ "; server_max_window_bits=9", true
+    ; "; server_max_window_bits=10", true
+    ; "; server_max_window_bits=12", false
+    ; "", false
+    ]
+    ~f:check_answer
+;;
+
 let bad_answers () =
   let timeout = Time_ns.Span.of_int_ms 200 in
   Deferred.List.iter
@@ -440,6 +466,7 @@ let () =
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
            ; test_case "bad answers" `Quick bad_answers
+           ; test_case "compression offered with a limit" `Quick limited_offer
            ] )
        ]);
   never_returns (Scheduler.go ())

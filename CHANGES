@@ -27,6 +27,8 @@ Fixed:
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.
+- A client that offers `permessage-deflate` with parameters checks that the
+  answer keeps to them, and keeps to the `client_max_window_bits` it promised.
 - What a peer sends is escaped in logs. Of a handshake, the values of the
   client's headers and the cookies of the answer are not logged.
 

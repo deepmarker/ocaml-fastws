@@ -169,6 +169,55 @@ let negotiation () =
     [ "server_max_window_bits", Some "9"; "server_max_window_bits", Some "9" ]
 ;;
 
+(* What a client takes from an answer, given the parameters it offered. *)
+let answers () =
+  let answer offer params =
+    Deflate.of_answer ~offers:[ Deflate.extension_name, offer ] params
+  in
+  let check what expected offer params =
+    check bool what expected (Result.is_ok (answer offer params))
+  in
+  let server bits = "server_max_window_bits", Some bits in
+  let client bits = "client_max_window_bits", bits in
+  let no_context = "server_no_context_takeover", None in
+  check "nothing asked" true [] [];
+  check "a window not asked for" true [] [ server "12" ];
+  check "the window asked for" true [ server "10" ] [ server "10" ];
+  check "a smaller one" true [ server "10" ] [ server "9" ];
+  check "a larger one" false [ server "10" ] [ server "12" ];
+  check "the window asked for, ignored" false [ server "10" ] [];
+  check "no context, ignored" false [ no_context ] [];
+  check "no context, granted" true [ no_context ] [ no_context ];
+  check "no context, not asked for" true [] [ no_context ];
+  check "our window limited, not offered" true [] [ client (Some "10") ];
+  check "our window limited, offered" true [ client None ] [ client (Some "10") ];
+  let offers = [ "x-other", []; Deflate.extension_name, [ server "10" ] ] in
+  let of_other = Deflate.of_answer ~offers [] in
+  Alcotest.check bool "what another extension offers" true (Result.is_error of_other)
+;;
+
+(* The client said that it uses a window of 512 bytes at most. A server may
+   count on that, and keep no more. *)
+let promised_window () =
+  let promise = [ "client_max_window_bits", Some "9" ] in
+  let block = String.init 2_000 ~f:(fun i -> Char.of_int_exn (i * i * 7 / 13 % 256)) in
+  let size client = String.length (Deflate.compress client (block ^ block)) in
+  let limited = size (create `Client promise) in
+  check bool "a small window finds less" true (size (create `Client []) < limited);
+  let after ~offer answer =
+    Deflate.of_answer ~offers:[ Deflate.extension_name, offer ] answer
+    |> Result.ok_or_failwith
+    |> size
+  in
+  check int "no word of it in the answer" limited (after ~offer:promise []);
+  check
+    int
+    "a larger one in the answer"
+    limited
+    (after ~offer:promise [ "client_max_window_bits", Some "15" ]);
+  check int "the server's own idea" limited (after ~offer:[] promise)
+;;
+
 let () =
   run
     "permessage-deflate"
@@ -180,6 +229,8 @@ let () =
         ; test_case "limits" `Quick limits
         ; test_case "a refused message frees its memory" `Quick refusal_frees
         ; test_case "negotiation" `Quick negotiation
+        ; test_case "answers" `Quick answers
+        ; test_case "a promised window" `Quick promised_window
         ] )
     ]
 ;;
