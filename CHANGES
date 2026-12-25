@@ -38,6 +38,7 @@ Fixed:
 Added:
 
 - `?timeout` on `connect` and `with_connection`, and `close`.
+- `Fastws.Utf8`, an incremental validator. `uutf` is no longer needed.
 
 Earlier in this release:
 

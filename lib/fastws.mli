@@ -148,6 +148,8 @@ module Close_frame : sig
   val pp_error : Format.formatter -> error -> unit
 end
 
+module Utf8 = Utf8
+
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker
 

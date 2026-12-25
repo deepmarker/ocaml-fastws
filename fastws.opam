@@ -15,7 +15,6 @@ depends: [
   "ppx_sexp_conv"
   "faraday"
   "httpun-types"
-  "uutf"
   "alcotest" {with-test}
   "odoc" {with-doc}
 ]

@@ -80,6 +80,7 @@ module Opcode = Opcode
 module Header = Header
 module Frame = Frame
 module Close_frame = Close_frame
+module Utf8 = Utf8
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker

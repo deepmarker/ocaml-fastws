@@ -19,15 +19,6 @@ let valid_code = function
   | _ -> false
 ;;
 
-let valid_utf_8 value =
-  Uutf.String.fold_utf_8
-    (fun valid _ -> function
-       | `Uchar _ -> valid
-       | `Malformed _ -> false)
-    true
-    value
-;;
-
 let of_payload payload =
   match String.length payload with
   | 0 -> Ok { code = None; reason = "" }
@@ -38,7 +29,7 @@ let of_payload payload =
     then Error (Invalid_code code)
     else (
       let reason = String.sub payload 2 (length - 2) in
-      if valid_utf_8 reason
+      if Utf8.is_valid reason
       then Ok { code = Some code; reason }
       else Error Invalid_utf8_reason)
 ;;

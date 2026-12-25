@@ -24,7 +24,6 @@
   ppx_sexp_conv
   faraday
   httpun-types
-  uutf
   (alcotest :with-test))
  (tags
   (websocket async)))
