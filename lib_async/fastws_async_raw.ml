@@ -289,6 +289,10 @@ let mk_r2 src decoder r ~socket_writer w =
    does not read must not keep the connection. *)
 let drain_timeout = Time_ns.Span.of_int_sec 5
 
+(* How much may wait for the socket before more frames are written. A frame that
+   is larger goes alone. *)
+let max_unsent = 64 * 1024
+
 let mk_w2 ?monitor ~mask src w r =
   let downstream_flushed () =
     match Pipe.is_closed r with
@@ -305,10 +309,7 @@ let mk_w2 ?monitor ~mask src w r =
       close_sent := Frame.is_close frame;
       write_frame ~mask src w frame)
   in
-  (* Will terminate if any of the following returns. *)
-  let on_msg q =
-    Queue.iter q ~f:write;
-    (* flush writer *)
+  let flush () =
     Writer.flushed_or_failed_with_result w
     >>| function
     | Flushed _ts -> ()
@@ -321,8 +322,18 @@ let mk_w2 ?monitor ~mask src w r =
          whole process. *)
       Pipe.close_read r
   in
+  let rec on_msg q =
+    match Queue.dequeue q with
+    | None -> flush ()
+    | Some frame ->
+      write frame;
+      if Writer.bytes_to_write w < max_unsent
+      then on_msg q
+      else flush () >>= fun () -> on_msg q
+  in
   let too_late = Pipe.closed r >>= fun () -> Clock_ns.after drain_timeout in
-  (* Writer guaranteed to be closed after this. *)
+  (* Will terminate if any of the following returns, and the writer is guaranteed
+     to be closed after it. *)
   Monitor.protect
     ~finally:(fun () ->
       Pipe.close_read r;

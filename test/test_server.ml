@@ -642,6 +642,25 @@ let close_flushes ?read how () =
   Tcp.Server.close server
 ;;
 
+(* The write system calls of this process so far, where the kernel counts them. *)
+let write_calls () =
+  Option.try_with (fun () ->
+    In_channel.read_lines "/proc/self/io"
+    |> List.find_map_exn ~f:(String.chop_prefix ~prefix:"syscw: ")
+    |> Int.of_string)
+  |> Option.value ~default:0
+;;
+
+(* Messages written together leave together. Each used to take a system call of
+   its own. *)
+let burst_is_sent_together () =
+  let before = write_calls () in
+  close_flushes ~read:until_close Fastws_async.close ()
+  >>| fun () ->
+  let calls = write_calls () - before in
+  check bool (sprintf "1000 messages in %d system calls" calls) true (calls < 100)
+;;
+
 (* The Close frame of the peer used to throw away what the user had not read. *)
 let unread_messages_survive ending () =
   let message = "\x81\x01m" in
@@ -781,11 +800,14 @@ let sending_failure () =
   |> Fastws_async.Raw.to_or_error
   >>| ok_exn
   >>= fun conn ->
-  Pipe.write_without_pushback (Fastws_async.w conn) "bad";
+  List.iter
+    [ "good"; "bad"; "late" ]
+    ~f:(Pipe.write_without_pushback (Fastws_async.w conn));
   within "the monitor" error
   >>= fun (_ : exn) ->
-  within "the end" (Pipe.closed (Fastws_async.r conn))
-  >>= fun () ->
+  within "the end" (Pipe.to_list (Fastws_async.r conn))
+  >>= fun echoed ->
+  check bool "nothing after it" false (List.mem echoed "late" ~equal:String.equal);
   within "the other side's end" (Ivar.read closed) >>= fun () -> Tcp.Server.close server
 ;;
 
@@ -1002,6 +1024,7 @@ let () =
            ; test_case "our own close is not reported" `Quick own_close_is_not_reported
            ; test_case "on_close raises" `Quick on_close_failure
            ; test_case "a message the user cannot read" `Quick conversion_failure
+           ; test_case "a burst is sent together" `Quick burst_is_sent_together
            ; test_case "a message that makes no frame" `Quick sending_failure
            ] )
        ]);

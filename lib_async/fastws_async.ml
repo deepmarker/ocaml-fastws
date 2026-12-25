@@ -271,6 +271,10 @@ let compress deflate (frame : Frame.t) =
    own. *)
 let close_timeout = Time_ns.Span.of_int_sec 5
 
+(* How many messages are turned into frames at a time. Fewer than
+   [max_queued_for_pong], so that a pong need not wait for a long queue. *)
+let max_batch = 32
+
 let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 ~socket_writer () =
   let to_frame =
     match deflate with
@@ -283,8 +287,26 @@ let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 ~socket_writer ()
     if Frame.is_close frame then Pipe.close_read from_user;
     frame
   in
+  let consumer =
+    Pipe.add_consumer from_user ~downstream_flushed:(fun () -> Pipe.downstream_flushed w2)
+  in
+  (* Together, so that they leave in one system call, but one after the other:
+     when one cannot be made into a frame, those before it are sent. *)
+  let send messages =
+    Queue.iter messages ~f:(fun x ->
+      Pipe.write_without_pushback_if_open w2 (to_last_frame x));
+    Pipe.pushback w2
+  in
+  let sending =
+    Pipe.iter'
+      from_user
+      ~continue_on_error:false
+      ~max_queue_length:max_batch
+      ~flushed:(Consumer consumer)
+      ~f:send
+  in
   let closing_handshake =
-    Pipe.transfer from_user w2 ~f:to_last_frame
+    Deferred.any_unit [ sending; Pipe.closed w2 ]
     >>= fun () ->
     let close = Option.value st.last_frame ~default:(Frame.String.close ()) in
     Pipe.write_without_pushback_if_open w2 close;
