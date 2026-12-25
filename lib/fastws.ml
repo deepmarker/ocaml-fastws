@@ -16,7 +16,24 @@ module Crypto = struct
 
   let to_string t = t
   let of_string t = t
-  let generate len = String.init len (fun _ -> Char.chr @@ Random.int 256)
+
+  external getentropy : bytes -> int -> int -> unit = "fastws_getentropy"
+
+  (* The most one call gives. *)
+  let max_getentropy = 256
+
+  let generate len =
+    let buf = Bytes.create len in
+    let rec fill pos =
+      if pos < len
+      then (
+        let n = min max_getentropy (len - pos) in
+        getentropy buf pos n;
+        fill (pos + n))
+    in
+    fill 0;
+    Bytes.unsafe_to_string buf
+  ;;
 end
 
 let websocket_uuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

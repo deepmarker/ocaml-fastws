@@ -3,4 +3,7 @@
  (public_name fastws)
  (preprocess
   (pps ppx_sexp_conv))
+ (foreign_stubs
+  (language c)
+  (names entropy_stubs))
  (libraries sexplib faraday httpun-types uutf))

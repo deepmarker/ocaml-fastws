@@ -7,6 +7,13 @@
  (libraries fastws alcotest))
 
 (test
+ (name test_decoder)
+ (modules test_decoder)
+ (preprocess
+  (pps ppx_jane))
+ (libraries core fastws alcotest))
+
+(test
  (name test_reassemble)
  (modules test_reassemble)
  (preprocess

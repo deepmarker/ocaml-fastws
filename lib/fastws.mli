@@ -11,6 +11,8 @@ module type CRYPTO = sig
   val to_string : buffer -> string
 end
 
+(** Random bytes from the kernel, as RFC 6455 (section 10.3) wants for masking
+    keys: a peer that sees some must not be able to tell the next. *)
 module Crypto : CRYPTO with type buffer = string
 
 val websocket_uuid : string

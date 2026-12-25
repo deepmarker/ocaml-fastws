@@ -1,6 +1,13 @@
 Unreleased
 ----------
 
+Fixed:
+
+- Masking keys and `Sec-WebSocket-Key` came from OCaml's unseeded generator, the
+  same in every process. They come from the system's (`getentropy`).
+
+Earlier in this release:
+
 - **Breaking:** `Fastws_async.t` is abstract. Read a connection with
   `Fastws_async.r`, `Fastws_async.w` and `Fastws_async.transport` instead of
   matching `{ r; w }`, and build one by hand with `Fastws_async.of_pipes`.
