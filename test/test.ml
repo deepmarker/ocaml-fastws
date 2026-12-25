@@ -125,6 +125,18 @@ let long_reasons () =
   check_reason "a character across the limit" (a 121) (a 121 ^ "\xe2\x82\xac")
 ;;
 
+(* Past the number that comes in one system call. *)
+let masking_keys_are_new () =
+  let next = masking_keys () in
+  let keys = List.init 200 (fun _ -> next ()) in
+  check
+    (list int)
+    "four bytes each"
+    (List.map (fun _ -> 4) keys)
+    (List.map String.length keys);
+  check int "all different" 200 (List.length (List.sort_uniq String.compare keys))
+;;
+
 let close_frames =
   [ test_case "long reasons" `Quick long_reasons
   ; test_case "empty" `Quick (fun () -> check_close None "" "")
@@ -158,5 +170,6 @@ let () =
     ; "roundtrip_multi", roundtrip_unmasked_multi
     ; "roundtrip_masked_multi", roundtrip_masked_multi
     ; "close frames", close_frames
+    ; "masking", [ test_case "keys" `Quick masking_keys_are_new ]
     ]
 ;;

@@ -234,14 +234,14 @@ let handshake
        check_answer src ~nonce ~offers:(get_extensions headers) ~protocols r)
 ;;
 
-let write_frame ~mask src w (frame : Frame.t) =
+let write_frame ?next_key src w (frame : Frame.t) =
   (* A server never masks (RFC 6455, section 5.1), whatever the frame carries:
      one built from a frame the client sent may still hold its masking key. *)
-  let key = if mask then Some Crypto.(to_string (generate 4)) else None in
+  let mask = Option.map next_key ~f:(fun next_key -> next_key ()) in
   let length = String.length frame.payload in
-  let frame = { frame with header = { frame.header with mask = key; length } } in
+  let frame = { frame with header = { frame.header with mask; length } } in
   Logs.debug ~src (fun m -> m "-> %a" Frame.pp frame);
-  if mask
+  if Option.is_some mask
   then Writer.write_bytes w (Frame.to_bytes frame)
   else (
     (* As it is, the payload needs no copy other than the writer's. *)
@@ -299,7 +299,7 @@ let drain_timeout = Time_ns.Span.of_int_sec 5
    is larger goes alone. *)
 let max_unsent = 64 * 1024
 
-let mk_w2 ?monitor ~mask src w r =
+let mk_w2 ?monitor ?next_key src w r =
   let downstream_flushed () =
     match Pipe.is_closed r with
     | true -> return `Reader_closed (* Not sure if this is correct. *)
@@ -313,7 +313,7 @@ let mk_w2 ?monitor ~mask src w r =
     if Writer.is_open w && not !close_sent
     then (
       close_sent := Frame.is_close frame;
-      write_frame ~mask src w frame)
+      write_frame ?next_key src w frame)
   in
   let flush () =
     Writer.flushed_or_failed_with_result w
@@ -358,13 +358,13 @@ let mk_w2 ?monitor ~mask src w r =
 
 let of_initialized ?monitor ?deflate ~max_message_size role src r w =
   let decoder = Decoder.create ?deflate ~max_message_size role in
-  let mask =
+  let next_key =
     match role with
-    | `Client -> true
-    | `Server -> false
+    | `Client -> Some (masking_keys ())
+    | `Server -> None
   in
   ( Pipe.create_reader ~close_on_exception:false (mk_r2 src decoder r ~socket_writer:w)
-  , Pipe.create_writer (mk_w2 ?monitor ~mask src w) )
+  , Pipe.create_writer (mk_w2 ?monitor ?next_key src w) )
 ;;
 
 let connect

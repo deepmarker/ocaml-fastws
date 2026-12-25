@@ -36,6 +36,19 @@ module Crypto = struct
   ;;
 end
 
+let masking_keys () =
+  let keys = ref ""
+  and used = ref 0 in
+  fun () ->
+    if !used = String.length !keys
+    then (
+      keys := Crypto.generate Crypto.max_getentropy;
+      used := 0);
+    let key = String.sub !keys !used 4 in
+    used := !used + 4;
+    key
+;;
+
 let websocket_uuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 let string_of_exts exts =

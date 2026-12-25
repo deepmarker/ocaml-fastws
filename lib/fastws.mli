@@ -15,6 +15,11 @@ end
     keys: a peer that sees some must not be able to tell the next. *)
 module Crypto : CRYPTO with type buffer = string
 
+(** The masking keys of one connection: each call of [masking_keys ()] gives the
+    next one, from {!Crypto}. They are taken 64 at a time: a system call for each
+    costs more than making a small frame. *)
+val masking_keys : unit -> unit -> string
+
 val websocket_uuid : string
 
 val headers

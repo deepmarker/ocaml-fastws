@@ -61,6 +61,8 @@ Faster:
   with a system call each.
 - A server sends a payload without copying it into a frame first, which for
   large messages cost mostly garbage collection. Masking takes 32 bytes a step.
+- A client gets the masking keys of 64 frames with one system call, not one for
+  each frame.
 
 Added:
 
@@ -72,7 +74,8 @@ Added:
 - `?max_message_size` on every connection, `?timeout` on `connect` and
   `with_connection`, and `close`.
 - `Fastws.Utf8`, an incremental validator, `Fastws.Mask`,
-  `Fastws.Header.to_bytes` and `Fastws.Frame.to_bytes`. `uutf` and `faraday-async` are no longer needed.
+  `Fastws.Header.to_bytes`, `Fastws.Frame.to_bytes` and `Fastws.masking_keys`.
+  `uutf` and `faraday-async` are no longer needed.
 
 Earlier in this release:
 
