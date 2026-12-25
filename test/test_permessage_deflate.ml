@@ -108,6 +108,18 @@ let limits () =
     (decompress (create `Client []) "\xff\xff\xff\xff")
 ;;
 
+(* The connection of a message that is refused lives on for a while, to say so. *)
+let refusal_frees () =
+  let t = create `Client [] in
+  let bomb = Deflate.compress t (String.make 10_000_000 'a') in
+  let allocated = Gc.allocated_bytes () in
+  check string "refused" "<too big>" (decompress ~max_size:5_000_000 t bomb);
+  let allocated = Gc.allocated_bytes () -. allocated in
+  check bool "in buffers up to the limit" true Float.(allocated < 14e6);
+  let kept = Obj.reachable_words (Obj.repr t) * Sys.word_size_in_bits / 8 in
+  check bool "nothing is kept" true (kept < 100_000)
+;;
+
 let params = list (pair string (option string))
 
 let negotiation () =
@@ -147,6 +159,7 @@ let () =
       , [ test_case "examples" `Quick rfc_examples
         ; test_case "empty final blocks" `Quick empty_final_blocks
         ; test_case "limits" `Quick limits
+        ; test_case "a refused message frees its memory" `Quick refusal_frees
         ; test_case "negotiation" `Quick negotiation
         ] )
     ]

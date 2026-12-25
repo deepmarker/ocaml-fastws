@@ -174,18 +174,23 @@ let close t =
 let initial_output = 16 * 1024
 let max_kept_output = 1024 * 1024
 
-let make_room t =
+(* The buffer never needs to be larger than [most]. *)
+let make_room t ~most =
   if t.filled = Bytes.length t.output
   then (
-    let larger = Bytes.create (Int.max initial_output (2 * t.filled)) in
+    let larger = Bytes.create (Int.max initial_output (2 * t.filled) |> Int.min most) in
     Bytes.blit ~src:t.output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.filled;
     t.output <- larger)
 ;;
 
+let clear_output t =
+  t.filled <- 0;
+  if Bytes.length t.output > max_kept_output then t.output <- Bytes.create 0
+;;
+
 let take_output t ~len =
   let message = Bytes.To_string.sub t.output ~pos:0 ~len in
-  t.filled <- 0;
-  if Bytes.length t.output > max_kept_output then t.output <- Bytes.create 0;
+  clear_output t;
   message
 ;;
 
@@ -197,8 +202,10 @@ exception Over_max_size
 let inflate_all t ~max_size input =
   let stream = force t.inflate in
   let len = String.length input in
+  (* One byte over the limit is enough to know, unless there is no limit. *)
+  let most = Int.max max_size (max_size + 1) in
   let rec go pos =
-    make_room t;
+    make_room t ~most;
     let room = Bytes.length t.output - t.filled in
     let ended, used, produced =
       Zlib.inflate_string
@@ -235,15 +242,19 @@ let decompress t ~max_size compressed =
     if t.reset_inflate then inflate_reset (force t.inflate)
   with
   | () -> Ok (take_output t ~len:t.filled)
-  | exception Over_max_size -> Error Too_big
-  | exception (Zlib.Error (_, msg) | Failure msg) -> Error (Corrupt msg)
+  | exception Over_max_size ->
+    clear_output t;
+    Error Too_big
+  | exception (Zlib.Error (_, msg) | Failure msg) ->
+    clear_output t;
+    Error (Corrupt msg)
 ;;
 
 let deflate_all t input =
   let stream = force t.deflate in
   let len = String.length input in
   let rec go pos =
-    make_room t;
+    make_room t ~most:Int.max_value;
     let room = Bytes.length t.output - t.filled in
     let _, used, produced =
       Zlib.deflate_string
