@@ -20,11 +20,20 @@ module State = struct
     ; mutable late_pong : Frame.t option
       (** The answer to the last ping, held back while {!Pipe.pushback} says
           that the peer is not reading. *)
+    ; mutable last_frame : Frame.t option
+      (** The Close frame to end with, once the peer has ended the connection:
+          the answer to its own, or what it did wrong. *)
     }
 
   let create ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
     let now = Time_ns.now () in
-    { on_pong; on_close; opened = now; last_recv = now; late_pong = None }
+    { on_pong
+    ; on_close
+    ; opened = now
+    ; last_recv = now
+    ; late_pong = None
+    ; last_frame = None
+    }
   ;;
 end
 
@@ -243,6 +252,7 @@ let rec read_loop t ~incoming ~w =
     (match on_batch batch ~f:(on_incoming t messages) with
      | Read_on -> give t messages >>= fun () -> read_loop t ~incoming ~w
      | End close ->
+       t.st.last_frame <- Some close;
        Pipe.close_read incoming;
        don't_wait_for (give t messages);
        wait_for_answers t w >>| fun () -> Pipe.write_without_pushback_if_open t.w2 close)
@@ -261,7 +271,7 @@ let compress deflate (frame : Frame.t) =
    own. *)
 let close_timeout = Time_ns.Span.of_int_sec 5
 
-let write_loop to_frame ?deflate ~from_user ~w2 () =
+let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 () =
   let to_frame =
     match deflate with
     | None -> to_frame
@@ -276,7 +286,8 @@ let write_loop to_frame ?deflate ~from_user ~w2 () =
   let closing_handshake =
     Pipe.transfer from_user w2 ~f:to_last_frame
     >>= fun () ->
-    Pipe.write_without_pushback_if_open w2 (Frame.String.close ());
+    let close = Option.value st.last_frame ~default:(Frame.String.close ()) in
+    Pipe.write_without_pushback_if_open w2 close;
     Pipe.closed w2
   in
   let too_late = Pipe.closed from_user >>= fun () -> Clock_ns.after close_timeout in
@@ -329,7 +340,7 @@ let after_init
   let r, to_user = Pipe.create () in
   let from_user, w = Pipe.create () in
   let reading = read_loop { src; monitor; st; of_frame; w2; to_user } ~incoming ~w in
-  let writing = write_loop to_frame ?deflate ~from_user ~w2 in
+  let writing = write_loop st to_frame ?deflate ~from_user ~w2 in
   (Monitor.try_with ~extract_exn:true writing
    >>> fun result ->
    Result.iter_error result ~f:(report src monitor "cannot send a message");

@@ -742,6 +742,29 @@ let user_close_ends_the_writer () =
   >>= fun () -> Writer.close w >>= fun () -> Tcp.Server.close server
 ;;
 
+(* The peer broke the protocol, and the user closes before having read what came
+   first: the peer is still told why. *)
+let verdict_is_kept () =
+  Fastws_async.Server.serve
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ (_ : (string, string) Fastws_async.t) ->
+       Clock_ns.after (Time_ns.Span.of_int_ms 100))
+  >>= fun server ->
+  Tcp.connect
+    (Tcp.Where_to_connect.of_host_and_port
+       (Host_and_port.create ~host:"127.0.0.1" ~port:(Tcp.Server.listening_on server)))
+  >>= fun (_, r, w) ->
+  let masked = "\x81\x81\x00\x00\x00\x00a"
+  and unmasked = "\x81\x01a" in
+  Writer.write w (upgrade () ^ masked ^ unmasked);
+  within "the end" (Reader.contents r)
+  >>= fun got ->
+  check bool "1002" true (String.is_substring got ~substring:"\x03\xea");
+  Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -758,6 +781,7 @@ let () =
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
+           ; test_case "a verdict is kept" `Quick verdict_is_kept
            ; test_case "a Close the user writes" `Quick user_writes_a_close
            ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer
            ] )
