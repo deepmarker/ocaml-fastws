@@ -10,41 +10,21 @@ open Fastws
 open Fastws_async_raw
 
 module State = struct
-  type state =
-    | Open
-    | Close_sent
-    | Close_recv
-    | Closed
-
   type t =
-    { mutable conn_state : state
-    ; on_pong : Time_ns.t option -> unit
+    { on_pong : Time_ns.t option -> unit
     ; on_close : Close_frame.t -> unit
-    ; mutable dec : Permessage_deflate.t option
+    ; opened : Time_ns.t
+    ; mutable last_recv : Time_ns.t
+      (** When the peer's application last sent something, a text or a binary
+          message. What {!liveness} watches. *)
     ; mutable late_pong : Frame.t option
       (** The answer to the last ping, held back while {!Pipe.pushback} says
           that the peer is not reading. *)
-    ; opened : Time_ns.t
-    ; mutable last_recv : Time_ns.t
-      (** When a frame was last read from the peer, of any kind -- a pong, a
-            close, a data frame. What {!liveness} watches. *)
     }
 
-  let create ?dec ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
+  let create ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
     let now = Time_ns.now () in
-    { on_pong
-    ; on_close
-    ; conn_state = Open
-    ; dec
-    ; late_pong = None
-    ; opened = now
-    ; last_recv = now
-    }
-  ;;
-
-  let close t =
-    Option.iter t.dec ~f:Permessage_deflate.close;
-    t.dec <- None
+    { on_pong; on_close; opened = now; last_recv = now; late_pong = None }
   ;;
 end
 
@@ -78,38 +58,27 @@ let sent_at (st : State.t) payload =
   | _ -> None
 ;;
 
-let r3_of_r2 src (st : State.t) w2 ({ Frame.header; payload } as frame) =
-  match header.opcode with
-  | Ping ->
-    pong st w2 payload;
-    Ok None
-  | Close ->
-    (match Close_frame.of_payload payload with
-     | Error Close_frame.Invalid_utf8_reason ->
-       Error (Some (Status.InconsistentData, "close reason is not valid UTF-8"))
-     | Error error ->
-       Error
-         (Some
-            ( Status.ProtocolError
-            , Format.asprintf "invalid close frame: %a" Close_frame.pp_error error ))
-     | Ok close ->
-       st.on_close close;
-       let status = Option.map close.code ~f:Status.of_int in
-       (match status with
-        | None | Some (NormalClosure | GoingAway) ->
-          Logs.debug ~src (fun m ->
-            m "Remote endpoint closed connection %a" Close_frame.pp close)
-        | Some _ ->
-          Logs.err ~src (fun m ->
-            m "Remote endpoint closed connection with error %a" Close_frame.pp close));
-       Error None)
-  | Pong ->
-    st.on_pong (sent_at st payload);
-    Ok None
-  | Text | Binary -> Ok (Some frame)
-  | Continuation -> assert false
-  | Ctrl _ | Nonctrl _ ->
-    Error (Some (Status.UnsupportedExtension, "unsupported extension"))
+(* The Close frame that answers the peer's: the same, or why it is wrong. *)
+let answer_close src (st : State.t) ({ Frame.payload; _ } as frame) =
+  match Close_frame.of_payload payload with
+  | Error Close_frame.Invalid_utf8_reason ->
+    Frame.String.closef ~status:InconsistentData "close reason is not valid UTF-8"
+  | Error error ->
+    Frame.String.closef
+      ~status:ProtocolError
+      "invalid close frame: %a"
+      Close_frame.pp_error
+      error
+  | Ok close ->
+    st.on_close close;
+    (match Option.map close.code ~f:Status.of_int with
+     | None | Some (NormalClosure | GoingAway) ->
+       Logs.debug ~src (fun m ->
+         m "Remote endpoint closed connection %a" Close_frame.pp close)
+     | Some _ ->
+       Logs.err ~src (fun m ->
+         m "Remote endpoint closed connection with error %a" Close_frame.pp close));
+    frame
 ;;
 
 let heartbeat src w span =
@@ -175,94 +144,134 @@ let liveness src (st : State.t) span r2 w2 =
       Pipe.close w2))
 ;;
 
-let write_close (st : State.t) w fr =
-  match st.conn_state with
-  | Closed | Close_sent -> ()
-  | Close_recv ->
-    st.conn_state <- Closed;
-    Pipe.write_without_pushback_if_open w fr
-  | Open ->
-    st.conn_state <- Close_sent;
-    Pipe.write_without_pushback_if_open w fr
+(* The receiving side of a connection: [w2] takes the frames that answer the
+   peer's, [to_user] the messages. *)
+type 'r receiver =
+  { src : Logs.src
+  ; monitor : Monitor.t option
+  ; st : State.t
+  ; of_frame : Frame.t -> 'r
+  ; w2 : Frame.t Pipe.Writer.t
+  ; to_user : 'r Pipe.Writer.t
+  }
+
+(* What to do after a frame from the peer: read on, or end the connection with
+   this Close frame. *)
+type outcome =
+  | Read_on
+  | End of Frame.t
+
+let deliver t messages frame =
+  (* Only a frame that reaches the application counts as liveness: see
+     {!liveness}. *)
+  t.st.last_recv <- Time_ns.now ();
+  Queue.enqueue messages (t.of_frame frame);
+  Read_on
 ;;
 
-let decr_conn_state (st : State.t) =
-  st.conn_state
-  <- (match st.conn_state with
-      | Open | Close_recv -> Close_recv
-      | Close_sent -> Closed
-      | Closed -> Closed)
+let on_frame t messages (frame : Frame.t) =
+  Logs.debug ~src:t.src (fun m -> m "<- %a" Frame.pp frame);
+  match frame.header.opcode with
+  | (Text | Binary | Close) when Pipe.is_closed t.to_user ->
+    (* The user has closed the connection. A message comes too late, and a Close
+       frame is only the peer's answer to ours. *)
+    if Frame.is_close frame then End frame else Read_on
+  | Text | Binary -> deliver t messages frame
+  | Ping ->
+    pong t.st t.w2 frame.payload;
+    Read_on
+  | Pong ->
+    t.st.on_pong (sent_at t.st frame.payload);
+    Read_on
+  | Close -> End (answer_close t.src t.st frame)
+  | (Continuation | Ctrl _ | Nonctrl _) as opcode ->
+    raise_s [%message "BUG: the decoder let through" (opcode : Opcode.t)]
 ;;
 
-exception Closing of Frame.t
-
-let on_incoming src st of_frame w2 ret = function
+(* [of_frame], [on_pong] and [on_close] are the user's. When one raises, the
+   connection ends, and there is nobody to give the exception to but the
+   monitor. *)
+let on_incoming t messages = function
+  | Ok frame ->
+    (match on_frame t messages frame with
+     | outcome -> outcome
+     | exception exn ->
+       Logs.err ~src:t.src (fun m -> m "cannot take a frame, closing: %a" Exn.pp exn);
+       Option.iter t.monitor ~f:(fun m -> Monitor.send_exn m exn);
+       End (Frame.String.close ~status:(UnsupportedDataType, None) ()))
   | Error { Decoder.status; reason } ->
-    Logs.err ~src (fun m -> m "closing on a protocol violation: %s" reason);
-    raise (Closing (Frame.String.closef ~status "%s" reason))
-  | Ok fr ->
-    Logs.debug ~src (fun m -> m "<- %a" Frame.pp fr);
-    (match r3_of_r2 src st w2 fr with
-     | Error None ->
-       (* got a close frame *)
-       decr_conn_state st;
-       raise (Closing fr)
-     | Error (Some (status, msg)) ->
-       raise (Closing (Frame.String.closef ~status "%s" msg))
-     | Ok for_r3 ->
-       Option.iter for_r3 ~f:(fun fr ->
-         (* Only a frame that reaches the application counts as liveness: see
-            {!liveness}. *)
-         st.State.last_recv <- Time_ns.now ();
-         Queue.enqueue ret (of_frame fr)))
+    Logs.err ~src:t.src (fun m -> m "closing on a protocol violation: %s" reason);
+    End (Frame.String.closef ~status "%s" reason)
 ;;
 
-let mk_r3 ?monitor of_frame src st r2 w2 =
-  let close_all () =
-    Pipe.close_read r2;
-    Pipe.close w2
-  in
-  let transferf q =
-    let ret = Queue.create () in
-    (try Queue.iter q ~f:(on_incoming src st of_frame w2 ret) with
-     | Closing fr ->
-       write_close st w2 fr;
-       close_all ()
-     | exn ->
-       let status = Status.UnsupportedDataType in
-       let close_frame = Frame.String.close ~status:(status, None) () in
-       write_close st w2 close_frame;
-       close_all ();
-       Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn));
-    return ret
-  in
-  Pipe.create_reader ~close_on_exception:false (fun to_r3 ->
-    Pipe.transfer' r2 to_r3 ~f:transferf)
+let rec on_batch ~f q =
+  match Queue.dequeue q with
+  | None -> Read_on
+  | Some incoming ->
+    (match f incoming with
+     | Read_on -> on_batch ~f q
+     | End _ as outcome -> outcome)
 ;;
 
-let mk_w3 (st : State.t) to_frame w2 =
+(* The peer ended the connection, properly or not. The messages it sent before
+   that still count: the user has this long to take them and to answer on [w],
+   and the Close frame goes out behind the answers. *)
+let last_words = Time_ns.Span.of_int_sec 1
+
+let wait_for_answers t w =
+  let answered =
+    Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed w
+  in
+  Clock_ns.with_timeout last_words answered >>| ignore
+;;
+
+let give t messages =
+  if Pipe.is_closed t.to_user
+  then Deferred.unit
+  else Pipe.transfer_in t.to_user ~from:messages
+;;
+
+let rec read_loop t ~incoming ~w =
+  Pipe.read' incoming
+  >>= function
+  | `Eof -> Deferred.unit
+  | `Ok batch ->
+    let messages = Queue.create ~capacity:(Queue.length batch) () in
+    (match on_batch batch ~f:(on_incoming t messages) with
+     | Read_on -> give t messages >>= fun () -> read_loop t ~incoming ~w
+     | End close ->
+       Pipe.close_read incoming;
+       don't_wait_for (give t messages);
+       wait_for_answers t w >>| fun () -> Pipe.write_without_pushback_if_open t.w2 close)
+;;
+
+let compress deflate (frame : Frame.t) =
+  match frame.header.opcode with
+  | (Text | Binary) when frame.header.final ->
+    Permessage_deflate.compress deflate frame.payload
+    |> Frame.with_compressed_payload frame
+  | _ -> frame
+;;
+
+(* How long a connection lasts once the user has closed it: to send what is
+   still queued, the Close frame last, and for the peer to answer with its
+   own. *)
+let close_timeout = Time_ns.Span.of_int_sec 5
+
+let write_loop to_frame ?deflate ~from_user ~w2 () =
   let to_frame =
-    match st.dec with
+    match deflate with
     | None -> to_frame
-    | Some dec ->
-      let to_frame_compressed x =
-        let frame = to_frame x in
-        (* Compress frame *)
-        match frame.Frame.header.opcode with
-        | Text | Binary ->
-          (* Compress text/binary frames. *)
-          let compressed = Permessage_deflate.compress dec frame.Frame.payload in
-          Frame.with_compressed_payload frame compressed
-        | _ -> frame
-      in
-      to_frame_compressed
+    | Some deflate -> fun x -> compress deflate (to_frame x)
   in
-  Pipe.create_writer (fun from_w3 ->
-    Pipe.transfer from_w3 w2 ~f:to_frame
+  let closing_handshake =
+    Pipe.transfer from_user w2 ~f:to_frame
     >>= fun () ->
-    (* at this point from_w3 is closed, send close frame *)
-    write_close st w2 (Frame.String.close ());
-    Deferred.unit)
+    Pipe.write_without_pushback_if_open w2 (Frame.String.close ());
+    Pipe.closed w2
+  in
+  let too_late = Pipe.closed from_user >>= fun () -> Clock_ns.after close_timeout in
+  Deferred.any_unit [ closing_handshake; too_late ]
 ;;
 
 type transport =
@@ -289,6 +298,9 @@ let default_log = Logs.Src.create "fastws.async"
 (* As large as a frame could be when frames were all that was limited. *)
 let default_max_message_size = 100 * 1024 * 1024
 
+(* Closing either pipe closes the connection, and the connection ending, for
+   whatever reason, closes both. [w2] is what holds it up: closing it closes the
+   socket, once what was written is flushed. *)
 let after_init
       ?transport
       ?hb
@@ -298,22 +310,32 @@ let after_init
       ?on_close
       ?monitor
       src
-      (r2, w2)
+      (incoming, w2)
       of_frame
       to_frame
   =
-  let st = State.create ?dec:deflate ?on_pong ?on_close () in
+  let st = State.create ?on_pong ?on_close () in
   Option.iter hb ~f:(heartbeat src w2);
-  Option.iter max_idle ~f:(fun span -> liveness src st span r2 w2);
-  let r3 = mk_r3 ?monitor of_frame src st r2 w2 in
-  let w3 = mk_w3 st to_frame w2 in
-  (Pipe.closed w3 >>> fun () -> Pipe.close_read r3);
-  (Pipe.closed r3 >>> fun () -> Pipe.close_read r2);
-  (Deferred.all_unit [ Pipe.closed w3; Pipe.closed r3 ]
-   >>> fun () ->
-   State.close st;
-   Pipe.close w2);
-  Fields.create ~r:r3 ~w:w3 ~transport
+  Option.iter max_idle ~f:(fun span -> liveness src st span incoming w2);
+  let r, to_user = Pipe.create () in
+  let from_user, w = Pipe.create () in
+  let reading = read_loop { src; monitor; st; of_frame; w2; to_user } ~incoming ~w in
+  let finally () =
+    Pipe.close w2;
+    Pipe.close_read from_user;
+    (* [reading] uses it too. *)
+    upon reading (fun () -> Option.iter deflate ~f:Permessage_deflate.close);
+    Deferred.unit
+  in
+  don't_wait_for (Monitor.protect (write_loop to_frame ?deflate ~from_user ~w2) ~finally);
+  upon reading (fun () ->
+    Pipe.close to_user;
+    Pipe.close w2);
+  upon (Pipe.closed r) (fun () -> Pipe.close w);
+  (* When it is the user who closes, what [r] still holds is not wanted. When it
+     is the connection that ended, it is. *)
+  upon (Pipe.closed w) (fun () -> if not (Pipe.is_closed w2) then Pipe.close_read r);
+  Fields.create ~r ~w ~transport
 ;;
 
 let connect
@@ -408,10 +430,7 @@ let of_initialized
    client's upgrade request off the socket, check it, and answer 101 with the
    proof that this server read the key. The connection that follows is the
    same one [connect] gives a client, built by [of_initialized], whose frames
-   go out unmasked, as a server's must.
-
-   permessage-deflate is not offered: the RFC lets a server decline every
-   extension, and a client then sends and expects plain frames. *)
+   go out unmasked, as a server's must. *)
 module Server = struct
   type request =
     { target : string
@@ -558,11 +577,12 @@ module Server = struct
          |> Deferred.Or_error.return)
   ;;
 
-  (* One handler per connection. When it returns, the connection is closed, as
-     the TCP server closes the socket it came on. A request that is not a
+  (* One handler per connection. When it returns the connection is closed, and
+     only then its socket, by the TCP server: closing the socket under it would
+     lose the last messages and the Close frame. A request that is not a
      WebSocket upgrade is answered and closed without reaching the handler. *)
   let serve
-        ?src
+        ?(src = default_log)
         ?max_message_size
         ?on_pong
         ?on_close
@@ -577,9 +597,14 @@ module Server = struct
         to_frame
         handler
     =
-    Tcp.Server.create ~on_handler_error:`Ignore where (fun addr r w ->
+    let on_handler_error addr exn =
+      Logs.err ~src (fun m ->
+        m "%s: handler raised: %a" (Socket.Address.Inet.to_string addr) Exn.pp exn)
+    in
+    let on_handler_error = `Call on_handler_error in
+    Tcp.Server.create ~on_handler_error where (fun addr r w ->
       accept
-        ?src
+        ~src
         ?max_message_size
         ?on_pong
         ?on_close
@@ -600,9 +625,8 @@ module Server = struct
         Monitor.protect
           (fun () -> handler addr request conn)
           ~finally:(fun () ->
-            Pipe.close conn.w;
-            Pipe.close_read conn.r;
-            Deferred.unit))
+            close conn;
+            Writer.close_finished w))
   ;;
 end
 
@@ -642,17 +666,13 @@ let with_connection
     w
     of_frame
     to_frame
-  >>=? fun { r = r3; w = w3; transport = _ } ->
+  >>=? fun conn ->
+  (* The caller closes the socket next: not before the Close frame is out. *)
   let finally () =
-    (* Do closing stuff but do not report exn on this to avoid
-         hiding cause of previous error or eat results. *)
-    Monitor.try_with (fun () ->
-      Pipe.close_read r3;
-      Pipe.close w3;
-      Deferred.unit)
-    >>= fun _ign -> Deferred.unit
+    close conn;
+    Writer.close_finished w
   in
-  Monitor.protect (fun () -> f r3 w3 >>| fun res -> Ok res) ~finally
+  Monitor.protect (fun () -> f conn.r conn.w >>| fun res -> Ok res) ~finally
 ;;
 
 let with_connection'

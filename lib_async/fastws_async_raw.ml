@@ -282,6 +282,10 @@ let mk_r2 src decoder r w =
        | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn))
 ;;
 
+(* How long what is still queued when the user closes has to go out. A peer that
+   does not read must not keep the connection. *)
+let drain_timeout = Time_ns.Span.of_int_sec 5
+
 let mk_w2 ?monitor ~mask src w r =
   let downstream_flushed () =
     match Pipe.is_closed r with
@@ -289,13 +293,22 @@ let mk_w2 ?monitor ~mask src w r =
     | false -> Deferred.any_unit Writer.[ flushed w; close_finished w ] >>| fun () -> `Ok
   in
   let consumer = Pipe.add_consumer r ~downstream_flushed in
+  (* Nothing goes out behind a Close frame, whoever sent it (RFC 6455, section
+     5.5.1). *)
+  let close_sent = ref false in
+  let write frame =
+    if Writer.is_open w && not !close_sent
+    then (
+      close_sent := Frame.is_close frame;
+      write_frame ~mask src w frame)
+  in
   (* Will terminate if any of the following returns. *)
   let on_msg q =
-    Queue.iter q ~f:(fun frame -> if Writer.is_open w then write_frame ~mask src w frame);
+    Queue.iter q ~f:write;
     (* flush writer *)
     Writer.flushed_or_failed_with_result w
-    >>= function
-    | Flushed _ts -> Deferred.unit
+    >>| function
+    | Flushed _ts -> ()
     | _ ->
       (* The underlying writer failed to flush: the connection is dead.
          Stop the write loop cleanly by closing the pipe reader, which lets
@@ -303,8 +316,7 @@ let mk_w2 ?monitor ~mask src w r =
          Raising here would escape to the monitor in effect when
          [Pipe.create_writer] was called (not [?monitor]) and take down the
          whole process. *)
-      Pipe.close_read r;
-      Deferred.unit
+      Pipe.close_read r
   in
   (* Writer guaranteed to be closed after this. *)
   Monitor.protect
@@ -317,6 +329,7 @@ let mk_w2 ?monitor ~mask src w r =
          ; (Monitor.detach_and_get_next_error (Writer.monitor w)
             >>| fun exn -> Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn))
          ; Pipe.iter' ~continue_on_error:false ~flushed:(Consumer consumer) r ~f:on_msg
+         ; (Pipe.closed r >>= fun () -> Clock_ns.after drain_timeout)
          ])
 ;;
 

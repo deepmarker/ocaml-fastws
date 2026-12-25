@@ -11,6 +11,11 @@ Behaviour to watch when upgrading:
 - A message over `?max_message_size`, 100 MiB by default, closes the connection
   with 1009, counting all its fragments and once decompressed. Only the length
   of a single frame used to be limited.
+- When the user closes a connection, what it wrote is sent, then a Close frame,
+  and the socket stays open until the peer answers, for five seconds at most. It
+  used to be closed at once, losing what was still queued.
+- Closing `r` alone closes the connection. Any end of the connection closes `w`,
+  including an end of file.
 - `connect_or_result ?timeout` bounds the whole attempt, and gives `` `Timeout ``.
   The TCP and the TLS connection had that long each, and raised.
 - `Server.accept` and `Server.serve` require one `Host` header.
@@ -35,6 +40,7 @@ Fixed:
 - A peer sending pings and not reading the pongs could fill the memory.
 - A pong of eight bytes that did not answer one of our pings could raise, or
   report a round trip of centuries.
+- Messages received before the peer's Close frame, and not yet read, were lost.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.

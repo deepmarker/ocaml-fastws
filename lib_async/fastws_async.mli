@@ -25,7 +25,14 @@ type transport =
     {b A message is a whole one}: a text or a binary message, defragmented,
     decompressed and, for a text, valid UTF-8. Pings are answered, and a peer
     that breaks the protocol is told so and disconnected, without the user
-    hearing of either. *)
+    hearing of either.
+
+    {b Closing either pipe closes the connection.} What was written before is
+    sent, then a Close frame, and the socket is closed once the peer has
+    answered with its own, or five seconds later.
+
+    {b When the connection ends, for whatever reason, both pipes close.} What
+    the peer had sent before can still be read from {!r}. *)
 type ('r, 'w) t
 
 val r : ('r, _) t -> 'r Pipe.Reader.t
@@ -138,7 +145,7 @@ val connect
   -> (('r, 'w) t, Fastws_async_raw.err) Deferred.Result.t
 
 (** As {!connect}, for the time of a function: the connection is closed when it
-    returns or raises. *)
+    returns or raises, and the result is there once the Close frame is out. *)
 val with_connection
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
@@ -258,8 +265,9 @@ module Server : sig
     -> (request * ('a, 'b) t) Deferred.Or_error.t
 
   (** A TCP server that runs [handler] on each accepted WebSocket connection
-      and closes the connection when it returns. Requests refused by {!accept}
-      are answered and reported to [on_refused]. *)
+      and closes the connection when it returns, after sending what [handler]
+      had written. Requests refused by {!accept} are answered and reported to
+      [on_refused]. *)
   val serve
     :  ?src:Logs.src
     -> ?max_message_size:int

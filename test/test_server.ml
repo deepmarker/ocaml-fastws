@@ -532,6 +532,145 @@ let bad_answers () =
       >>= fun (_ : string) -> Tcp.Server.close server)
 ;;
 
+(* Masked frames, in the clear: how many texts, and whether a Close is last. *)
+let count_frames bytes =
+  let rec go pos texts =
+    match Char.to_int bytes.[pos] land 0xf with
+    | 8 -> texts, pos + 6 = String.length bytes
+    | _ -> go (pos + 6 + (Char.to_int bytes.[pos + 1] land 0x7f)) (texts + 1)
+    | exception _ -> texts, false
+  in
+  go 0 0
+;;
+
+(* A peer that hangs up as soon as it has the Close frame, [Reader.contents]
+   being one that never does. *)
+let until_close r =
+  let bytes = Bytes.create ((1000 * (6 + String.length "message")) + 6) in
+  Reader.really_read r bytes
+  >>| function
+  | `Ok -> Bytes.to_string bytes
+  | `Eof len -> Bytes.To_string.sub bytes ~pos:0 ~len
+;;
+
+(* All that was written before the close used to be lost past what fitted in one
+   Async cycle, and the Close frame always was. *)
+let close_flushes ?read how () =
+  raw_server ?read (fun w answer -> Writer.write w answer)
+  >>= fun (server, ended) ->
+  Fastws_async.connect_or_error ~extensions:[] payload text (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  for _ = 1 to 1000 do
+    Pipe.write_without_pushback (Fastws_async.w conn) "message"
+  done;
+  how conn;
+  within ~sec:8 "the end" ended
+  >>= fun bytes ->
+  check (pair int bool) "everything, then a Close" (1000, true) (count_frames bytes);
+  Tcp.Server.close server
+;;
+
+(* The Close frame of the peer used to throw away what the user had not read. *)
+let unread_messages_survive ending () =
+  let message = "\x81\x01m" in
+  raw_server (fun w answer ->
+    Writer.write w answer;
+    for _ = 1 to 1000 do
+      Writer.write w message
+    done;
+    match ending with
+    | `Close -> Writer.write w "\x88\x00"
+    | `Eof -> don't_wait_for (Writer.close w))
+  >>= fun (server, _) ->
+  connect server
+  >>| ok_exn
+  >>= fun conn ->
+  let slow = ref 0 in
+  let f _ =
+    incr slow;
+    if !slow % 100 = 0 then Clock_ns.after (Time_ns.Span.of_int_ms 5) else Deferred.unit
+  in
+  within "the end of file" (Pipe.iter (Fastws_async.r conn) ~f)
+  >>= fun () ->
+  check int "all of them" 1000 !slow;
+  within "the writer's end" (Pipe.closed (Fastws_async.w conn))
+  >>= fun () -> Tcp.Server.close server
+;;
+
+let conversion_failure () =
+  raw_server (fun w answer -> Writer.write w (answer ^ "\x81\x01m"))
+  >>= fun (server, ended) ->
+  let monitor = Monitor.create () in
+  let error = Monitor.detach_and_get_next_error monitor in
+  Fastws_async.connect_or_error ~monitor (fun _ -> failwith "no") text (url server "/")
+  >>| ok_exn
+  >>= fun (conn : (string, string) Fastws_async.t) ->
+  within "the monitor" error
+  >>= fun (_ : exn) ->
+  within "the end" (Pipe.closed (Fastws_async.r conn))
+  >>= fun () ->
+  within "the Close" ended
+  >>= fun bytes ->
+  check int "a Close frame" 0x88 (Char.to_int bytes.[0]);
+  Tcp.Server.close server
+;;
+
+(* The peer's answer to our Close is not the peer closing: a caller that takes
+   it for a disconnection it did not ask for would be wrong. *)
+let own_close_is_not_reported () =
+  echo_server ()
+  >>= fun (server, _, closed) ->
+  let on_close _ = fail "on_close called for our own close" in
+  Fastws_async.connect_or_error ~on_close payload text (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  Fastws_async.close conn;
+  within "the other side's end" (Ivar.read closed)
+  >>= fun () ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 50) >>= fun () -> Tcp.Server.close server
+;;
+
+let on_close_failure () =
+  raw_server (fun w answer -> Writer.write w (answer ^ "\x88\x00"))
+  >>= fun (server, ended) ->
+  let monitor = Monitor.create () in
+  let error = Monitor.detach_and_get_next_error monitor in
+  let on_close _ = failwith "no" in
+  Fastws_async.connect_or_error ~monitor ~on_close payload text (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  within "the monitor" error
+  >>= fun (_ : exn) ->
+  within "the end" (Pipe.closed (Fastws_async.w conn))
+  >>= fun () -> within "its socket" ended >>= fun (_ : string) -> Tcp.Server.close server
+;;
+
+let handler_says_goodbye () =
+  Fastws_async.Server.serve
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ conn ->
+       for i = 1 to 100 do
+         Pipe.write_without_pushback (Fastws_async.w conn) (Int.to_string i)
+       done;
+       Deferred.unit)
+  >>= fun server ->
+  let closed = Ivar.create () in
+  Fastws_async.connect_or_error
+    ~on_close:(Ivar.fill_exn closed)
+    payload
+    text
+    (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  within "the messages" (Pipe.to_list (Fastws_async.r conn))
+  >>= fun got ->
+  check int "all it wrote" 100 (List.length got);
+  within "the Close" (Ivar.read closed) >>= fun _ -> Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -547,6 +686,7 @@ let () =
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
+           ; test_case "last messages of a handler" `Quick handler_says_goodbye
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
@@ -555,6 +695,31 @@ let () =
            ; test_case "empty elements in a list" `Quick empty_elements
            ; test_case "the Host header" `Quick host_header
            ; test_case "a timeout at any step" `Quick timeout_of_any_step
+           ; test_case
+               "closing w flushes"
+               `Quick
+               (close_flushes ~read:until_close (fun c -> Pipe.close (Fastws_async.w c)))
+           ; test_case
+               "closing r flushes"
+               `Quick
+               (close_flushes ~read:until_close (fun c ->
+                  Pipe.close_read (Fastws_async.r c)))
+           ; test_case
+               ~timeout:(Time_float.Span.of_int_sec 10)
+               "closing both flushes, and ends without the peer's Close"
+               `Quick
+               (close_flushes Fastws_async.close)
+           ; test_case
+               "unread messages, then a Close"
+               `Quick
+               (unread_messages_survive `Close)
+           ; test_case
+               "unread messages, then a hang-up"
+               `Quick
+               (unread_messages_survive `Eof)
+           ; test_case "our own close is not reported" `Quick own_close_is_not_reported
+           ; test_case "on_close raises" `Quick on_close_failure
+           ; test_case "a message the user cannot read" `Quick conversion_failure
            ] )
        ]);
   never_returns (Scheduler.go ())
