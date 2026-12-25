@@ -5,6 +5,7 @@ Fixed:
 
 - Masking keys and `Sec-WebSocket-Key` came from OCaml's unseeded generator, the
   same in every process. They come from the system's (`getentropy`).
+- What a peer sends is escaped in logs.
 
 Earlier in this release:
 

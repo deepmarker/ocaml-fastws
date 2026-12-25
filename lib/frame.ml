@@ -12,6 +12,33 @@ let create ?rsv ?final ?mask ?(payload = "") opcode =
 let compare = Stdlib.compare
 let equal = Stdlib.( = )
 
+(* The peer chose these bytes: a line break or a terminal sequence in them must
+   not pass for one of the log's. A terminal has two sets of controls, and
+   U+009B starts a sequence as ESC [ does. *)
+let is_control c =
+  let code = Uchar.to_int c in
+  code < 0x20 || (code >= 0x7f && code < 0xa0)
+;;
+
+let escape_controls s =
+  let b = Buffer.create (String.length s) in
+  let rec add pos =
+    if pos < String.length s
+    then (
+      let decoded = String.get_utf_8_uchar s pos in
+      let length = Uchar.utf_decode_length decoded in
+      let character = String.sub s pos length in
+      let is_safe =
+        Uchar.utf_decode_is_valid decoded
+        && not (is_control (Uchar.utf_decode_uchar decoded))
+      in
+      Buffer.add_string b (if is_safe then character else String.escaped character);
+      add (pos + length))
+  in
+  add 0;
+  Buffer.contents b
+;;
+
 let pp ppf = function
   | { header; _ } when Header.has_rsv1 header ->
     (* Compressed data, do not display! *)
@@ -19,14 +46,20 @@ let pp ppf = function
   | { header = { opcode = Text; _ } as header; payload } ->
     let len = String.length payload in
     if Option.is_some (Sys.getenv_opt "FASTWS_PP_FULL") || len < 1024
-    then Format.fprintf ppf "%a <%s>" Sexplib.Sexp.pp (Header.sexp_of_t header) payload
+    then
+      Format.fprintf
+        ppf
+        "%a <%s>"
+        Sexplib.Sexp.pp
+        (Header.sexp_of_t header)
+        (escape_controls payload)
     else
       Format.fprintf
         ppf
         "%a <%s...>"
         Sexplib.Sexp.pp
         (Header.sexp_of_t header)
-        String.(sub payload 0 (min 4096 (length payload)))
+        (escape_controls String.(sub payload 0 (min 4096 (length payload))))
   | { header; _ } ->
     Format.fprintf ppf "%a <binary data>" Sexplib.Sexp.pp (Header.sexp_of_t header)
 ;;
