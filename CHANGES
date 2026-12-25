@@ -1,10 +1,16 @@
 Unreleased
 ----------
 
+Behaviour to watch when upgrading:
+
+- A message over 100 MiB fails the connection, counting all its fragments and
+  once decompressed. Only the length of a single frame used to be limited.
+
 Fixed:
 
 - Masking keys and `Sec-WebSocket-Key` came from OCaml's unseeded generator, the
   same in every process. They come from the system's (`getentropy`).
+- A few hundred kilobytes of compressed data could fill the memory.
 - What a peer sends is escaped in logs.
 
 Earlier in this release:

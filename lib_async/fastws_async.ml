@@ -9,6 +9,9 @@ module Time_ns = Time_ns_unix
 open Fastws
 open Fastws_async_raw
 
+(* As large as a frame can be. *)
+let default_max_message_size = 100 * 1024 * 1024
+
 module State = struct
   type state =
     | Open
@@ -23,18 +26,26 @@ module State = struct
     ; on_pong : Time_ns.t option -> unit
     ; on_close : Close_frame.t -> unit
     ; mutable dec : Permessage_deflate.t option
+    ; max_message_size : int
     ; mutable last_recv : Time_ns.t
       (** When a frame was last read from the peer, of any kind -- a pong, a
             close, a data frame. What {!liveness} watches. *)
     }
 
-  let create ?dec ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
+  let create
+        ?(max_message_size = default_max_message_size)
+        ?dec
+        ?(on_pong = Fn.ignore)
+        ?(on_close = Fn.ignore)
+        ()
+    =
     { buf = Buffer.create 4096
     ; header = None
     ; on_pong
     ; on_close
     ; conn_state = Open
     ; dec
+    ; max_message_size
     ; last_recv = Time_ns.now ()
     }
   ;;
@@ -46,6 +57,11 @@ module State = struct
     t.dec <- None
   ;;
 end
+
+let decompress (st : State.t) dec payload =
+  Or_error.try_with (fun () ->
+    Permessage_deflate.decompress_exn dec ~max_size:st.max_message_size payload)
+;;
 
 let reassemble (st : State.t) (t : Frame.t) =
   match t, st.header with
@@ -73,7 +89,7 @@ let reassemble (st : State.t) (t : Frame.t) =
          st.dec
          ~default:(Or_error.error_string "Compression context not available")
          ~f:(fun dec ->
-           Or_error.try_with (fun () -> Permessage_deflate.decompress_exn dec payload)
+           decompress st dec payload
            |> Or_error.map ~f:(fun decompressed ->
              let header = { h with length = String.length decompressed; rsv = 0 } in
              Some { Frame.header; payload = decompressed })))
@@ -96,6 +112,10 @@ let reassemble (st : State.t) (t : Frame.t) =
      passes through and the message it interrupted keeps reassembling. *)
   | { header = { opcode; _ } as h; payload }, Some _ when Opcode.is_control opcode ->
     Ok (Some { Frame.header = h; payload })
+  (* A limit on each frame is none on a message of any number of them. *)
+  | { header = { opcode = Continuation; _ }; payload }, Some _
+    when Buffer.length st.buf + String.length payload > st.max_message_size ->
+    Format.kasprintf Or_error.error_string "message too big"
   (* Continuation frame *)
   | { header = { opcode = Continuation; final; _ }; payload }, Some h ->
     Buffer.add_string st.buf payload;
@@ -116,7 +136,7 @@ let reassemble (st : State.t) (t : Frame.t) =
           st.dec
           ~default:(Or_error.error_string "Compression context not available")
           ~f:(fun dec ->
-            Or_error.try_with (fun () -> Permessage_deflate.decompress_exn dec payload)
+            decompress st dec payload
             |> Or_error.map ~f:(fun decompressed ->
               let length = String.length decompressed in
               let header = { h with final = true; rsv = 0; length } in
@@ -918,8 +938,8 @@ module For_testing = struct
   (* Drive the fragment reassembler over a sequence of frames on one
      connection state, which is otherwise unreachable from a test: it lives
      behind [of_initialized] and a real socket. *)
-  let reassemble frames =
-    let st = State.create () in
+  let reassemble ?max_message_size frames =
+    let st = State.create ?max_message_size () in
     List.map frames ~f:(fun frame -> reassemble st frame)
   ;;
 

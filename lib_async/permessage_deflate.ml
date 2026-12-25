@@ -88,7 +88,7 @@ let ensure_output_capacity t =
     t.output_buffer <- next)
 ;;
 
-let inflate_segment t input =
+let inflate_segment t ~max_size input =
   let input_len = String.length input in
   let rec loop pos =
     ensure_output_capacity t;
@@ -106,6 +106,7 @@ let inflate_segment t input =
         Zlib.Z_SYNC_FLUSH
     in
     t.output_pos <- t.output_pos + used_out;
+    if t.output_pos > max_size then failwith "message too big";
     let pos = pos + used_in in
     if pos < input_len || used_out = output_available
     then (
@@ -115,10 +116,10 @@ let inflate_segment t input =
   loop 0
 ;;
 
-let decompress_exn t compressed =
+let decompress_exn t ~max_size compressed =
   t.output_pos <- 0;
-  inflate_segment t compressed;
-  inflate_segment t "\x00\x00\xff\xff";
+  inflate_segment t ~max_size compressed;
+  inflate_segment t ~max_size "\x00\x00\xff\xff";
   reset_inflate t;
   Stdlib.Bytes.sub_string t.output_buffer 0 t.output_pos
 ;;

@@ -33,7 +33,9 @@ let bench ~iterations ~size =
       let before = Gc.quick_stat () in
       let started = Time_ns.now () in
       for i = 0 to iterations - 1 do
-        let actual = Deflate.decompress_exn decompressor messages.(i land 63) in
+        let actual =
+          Deflate.decompress_exn decompressor ~max_size:Int.max_value messages.(i land 63)
+        in
         if not (String.equal actual expected) then failwith "decompression mismatch"
       done;
       let elapsed = Time_ns.diff (Time_ns.now ()) started in

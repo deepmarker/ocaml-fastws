@@ -226,7 +226,10 @@ module For_testing : sig
   (** Feed frames through one connection's reassembler in order. [Ok None]
       is a fragment absorbed, [Ok (Some f)] a message or control frame
       handed on, and [Error] a protocol violation by the peer. *)
-  val reassemble : Fastws.Frame.t list -> Fastws.Frame.t option Or_error.t list
+  val reassemble
+    :  ?max_message_size:int
+    -> Fastws.Frame.t list
+    -> Fastws.Frame.t option Or_error.t list
 
   (** Whether a frame's header passes the pre-reassembly check, on a
       connection that did ([deflate:true]) or did not negotiate

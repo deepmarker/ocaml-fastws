@@ -19,7 +19,9 @@ let frame ?(final = true) ?(rsv = 0) opcode payload =
   }
 ;;
 
-let feed frames = Fastws_async.For_testing.reassemble frames
+let feed ?max_message_size frames =
+  Fastws_async.For_testing.reassemble ?max_message_size frames
+;;
 
 let ok_some what = function
   | Ok (Some f) -> f
@@ -97,6 +99,17 @@ let test_unfinished_continuation_is_an_error () =
   match feed [ frame ~final:false Binary "a"; frame Binary "b" ] with
   | [ _; Error _ ] -> ()
   | _ -> fail "a final data frame mid-message is a violation"
+;;
+
+let test_fragments_are_bounded () =
+  let fragments last =
+    [ frame ~final:false Text "abcdef"; frame ~final:false Continuation last ]
+  in
+  let accepted last =
+    List.for_all ~f:Or_error.is_ok (feed ~max_message_size:10 (fragments last))
+  in
+  check bool "at the limit" true (accepted "ghij");
+  check bool "over it" false (accepted "ghijk")
 ;;
 
 (* RFC 6455 §5.2. RSV1 is the one reserved bit fastws can ever accept, and only
@@ -183,6 +196,7 @@ let () =
             "an unfinished continuation is reported"
             `Quick
             test_unfinished_continuation_is_an_error
+        ; test_case "a message is bounded" `Quick test_fragments_are_bounded
         ] )
     ; ( "reserved bits"
       , [ test_case "rsv1 requires permessage-deflate" `Quick test_rsv1_needs_negotiation

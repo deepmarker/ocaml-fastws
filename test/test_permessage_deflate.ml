@@ -12,7 +12,9 @@ let round_trip ~no_takeover messages =
     ~f:(fun () ->
       List.iter messages ~f:(fun expected ->
         let compressed = Deflate.compress_exn compressor expected in
-        let actual = Deflate.decompress_exn decompressor compressed in
+        let actual =
+          Deflate.decompress_exn decompressor ~max_size:Int.max_value compressed
+        in
         Alcotest.(check string) "round trip" expected actual))
     ~finally:(fun () ->
       Deflate.close compressor;
@@ -27,11 +29,21 @@ let messages =
   ]
 ;;
 
+let bomb () =
+  let t = Deflate.of_params `Client [] in
+  let bomb = Deflate.compress_exn t (String.make 1_000_000 'a') in
+  Alcotest.(check bool) "it is small" true (String.length bomb < 2_000);
+  Alcotest.check_raises "and refused" (Failure "message too big") (fun () ->
+    ignore (Deflate.decompress_exn t ~max_size:999_999 bomb : string));
+  Deflate.close t
+;;
+
 let tests =
   [ Alcotest.test_case "context takeover" `Quick (fun () ->
       round_trip ~no_takeover:false messages)
   ; Alcotest.test_case "no context takeover" `Quick (fun () ->
       round_trip ~no_takeover:true messages)
+  ; Alcotest.test_case "a zip bomb" `Quick bomb
   ]
 ;;
 
