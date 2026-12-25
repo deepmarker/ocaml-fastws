@@ -24,7 +24,7 @@ let of_payload payload =
   | 0 -> Ok { code = None; reason = "" }
   | 1 -> Error Payload_length_one
   | length ->
-    let code = String.get_int16_be payload 0 in
+    let code = String.get_uint16_be payload 0 in
     if not (valid_code code)
     then Error (Invalid_code code)
     else (

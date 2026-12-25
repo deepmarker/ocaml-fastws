@@ -112,13 +112,13 @@ let close_callback () =
   in
   let r = Fastws_async.r conn
   and w = Fastws_async.w conn in
-  let payload = close_payload 4009 "subscription limit" in
-  let frame =
-    Frame.String.close ~status:(Status.Unknown 4009, Some "subscription limit") ()
-  in
+  let mask = "\x01\x02\x03\x04" in
+  let payload = Bytes.of_string (close_payload 4009 "subscription limit") in
+  Mask.apply mask ~offset:0 payload ~pos:0 ~len:(Bytes.length payload);
+  let header = Header.create ~length:(Bytes.length payload) ~mask Close in
   let serializer = Faraday.create 32 in
-  Header.serialize serializer frame.header;
-  Faraday.write_string serializer payload;
+  Header.serialize serializer header;
+  Faraday.write_bytes serializer payload;
   Faraday.close serializer;
   let wire_buf = Faraday.serialize_to_bigstring serializer in
   let wire = Bigstringaf.substring wire_buf ~off:0 ~len:(Bigstringaf.length wire_buf) in

@@ -3,15 +3,20 @@ Unreleased
 
 Behaviour to watch when upgrading:
 
+- A text message that is not valid UTF-8 closes the connection with 1007, as
+  RFC 6455 (section 8.1) requires. It used to be delivered.
 - A client refuses a server whose answer lacks `Connection: Upgrade`, or accepts
-  a subprotocol or an extension that was not offered.
-- A message over 100 MiB fails the connection, counting all its fragments and
-  once decompressed. Only the length of a single frame used to be limited.
+  a subprotocol or an extension that was not offered, and closes with 1002 on a
+  masked frame. A server closes with 1002 on an unmasked one.
+- A message over `?max_message_size`, 100 MiB by default, closes the connection
+  with 1009, counting all its fragments and once decompressed. Only the length
+  of a single frame used to be limited.
 - `connect_or_result ?timeout` bounds the whole attempt, and gives `` `Timeout ``.
   The TCP and the TLS connection had that long each, and raised.
 - `Server.accept` and `Server.serve` require one `Host` header.
-- **Breaking:** `Fastws_async.Raw.connect` also returns the compression agreed on,
-  and its `?timeout` is a `Time_ns.Span.t`.
+- **Breaking:** `Fastws_async.For_testing` is gone. In `Fastws_async.Raw`,
+  `connect` and `of_initialized` take other arguments, and their reader carries
+  whole messages or a protocol violation.
 
 Fixed:
 
@@ -37,7 +42,9 @@ Fixed:
 
 Added:
 
-- `?timeout` on `connect` and `with_connection`, and `close`.
+- `Server.accept ?max_message_size`.
+- `?max_message_size` on every connection, `?timeout` on `connect` and
+  `with_connection`, and `close`.
 - `Fastws.Utf8`, an incremental validator, `Fastws.Mask` and
   `Fastws.Frame.to_bytes`. `uutf` and `faraday-async` are no longer needed.
 

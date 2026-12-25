@@ -1,8 +1,186 @@
+(* What a receiver makes of a peer's bytes: the messages it delivers, or the
+   status it closes with. Every case is fed whole, then one byte at a time, and
+   must come out the same: TCP cuts where it likes. *)
+
 open Core
 open Alcotest
 open Fastws
+module Decoder = Fastws_async__.Decoder
+module Deflate = Fastws_async__.Permessage_deflate
 
 let key = "\x01\x02\x03\x04"
+
+let frame ?(final = true) ?(rsv = 0) ?mask opcode payload =
+  let length = String.length payload in
+  let header = Header.create ~rsv ~final ?mask ~length opcode in
+  Frame.to_bytes { header; payload } |> Bytes.to_string
+;;
+
+(* Feed as Async's reader does: what is not consumed comes again, with more. *)
+let decode ?deflate ?(max_message_size = 1000) ?(role = `Client) ~chunk bytes =
+  let deflate =
+    Option.map deflate ~f:(fun p -> Deflate.of_params role p |> Result.ok_or_failwith)
+  in
+  let t = Decoder.create ?deflate ~max_message_size role in
+  let buf = Bigstring.of_string bytes in
+  let got = Queue.create () in
+  let f (fr : Frame.t) =
+    Queue.enqueue got (sprintf !"%{sexp:Opcode.t} %s" fr.header.opcode fr.payload)
+  in
+  let rec go ~pos ~stop =
+    match Decoder.feed t buf ~pos ~len:(stop - pos) ~f with
+    | Error { status; _ } -> Queue.enqueue got (sprintf "close %d" (Status.to_int status))
+    | Ok progress ->
+      let pos =
+        match progress with
+        | `Continue -> stop
+        | `Consumed (n, _) -> pos + n
+      in
+      if stop < String.length bytes
+      then go ~pos ~stop:(Int.min (String.length bytes) (stop + chunk))
+  in
+  go ~pos:0 ~stop:(Int.min chunk (String.length bytes));
+  Queue.to_list got
+;;
+
+let case ?deflate ?max_message_size ?role name frames expected =
+  let bytes = String.concat frames in
+  let run () =
+    List.iter
+      [ String.length bytes; 1; 3; 7 ]
+      ~f:(fun chunk ->
+        check
+          (list string)
+          (sprintf "in chunks of %d" chunk)
+          expected
+          (decode ?deflate ?max_message_size ?role ~chunk bytes))
+  in
+  test_case name `Quick run
+;;
+
+(* A close with a reason may come between two fragments: some servers send
+   {"reason":"inbound queue full"} so. *)
+let messages =
+  let text = frame Text in
+  [ case "two messages" [ text "a"; frame Binary "\255" ] [ "Text a"; "Binary \255" ]
+  ; case "empty" [ text "" ] [ "Text " ]
+  ; case
+      "fragments"
+      [ frame ~final:false Text "he"
+      ; frame ~final:false Continuation ""
+      ; frame Continuation "llo"
+      ]
+      [ "Text hello" ]
+  ; case
+      "a ping between fragments"
+      [ frame ~final:false Text "a"; frame Ping "hb"; frame Continuation "b" ]
+      [ "Ping hb"; "Text ab" ]
+  ; case
+      "a close with a reason between fragments"
+      [ frame ~final:false Binary "a"
+      ; frame Close "\003\232full"
+      ; frame Continuation "b"
+      ]
+      [ "Close \003\232full"; "Binary ab" ]
+  ; case
+      "masked, to a server"
+      ~role:`Server
+      [ frame ~mask:key Text "hello" ]
+      [ "Text hello" ]
+  ; case
+      "a character over two fragments"
+      [ frame ~final:false Text "\xe2\x82"; frame Continuation "\xac" ]
+      [ "Text \xe2\x82\xac" ]
+  ; case "16-bit length" [ text (String.make 300 'x') ] [ "Text " ^ String.make 300 'x' ]
+  ]
+;;
+
+let violations =
+  let bad = [ "close 1002" ] in
+  [ case "unmasked, to a server" ~role:`Server [ frame Text "a" ] bad
+  ; case "masked, to a client" [ frame ~mask:key Text "a" ] bad
+  ; case "an orphan continuation" [ frame Continuation "a" ] bad
+  ; case "interleaved messages" [ frame ~final:false Text "a"; frame Text "b" ] bad
+  ; case "a fragmented ping" [ frame ~final:false Ping "a" ] bad
+  ; case "a ping of 126 bytes" [ frame Ping (String.make 126 'a') ] bad
+  ; case "a reserved opcode" [ frame (Nonctrl 3) "" ] bad
+  ; case "a reserved control opcode" [ frame (Ctrl 11) "" ] bad
+  ; case
+      "what came before still counts"
+      [ frame Text "a"; frame Continuation "" ]
+      ("Text a" :: bad)
+  ; case "invalid UTF-8" [ frame Text "a\xff" ] [ "close 1007" ]
+  ; case "a character cut short" [ frame Text "\xe2\x82" ] [ "close 1007" ]
+  ; case "not in binary" [ frame Binary "\xff" ] [ "Binary \xff" ]
+  ]
+;;
+
+(* The verdict comes with the byte that settles it, not with the end of a frame
+   that a peer may never send (Autobahn 6.4). *)
+let fails_fast () =
+  let whole = frame Text ("\xff" ^ String.make 100 'a') in
+  check
+    (list string)
+    "after the first bytes"
+    [ "close 1007" ]
+    (decode ~chunk:3 (String.prefix whole 3))
+;;
+
+let deflate = []
+
+let reserved_bits =
+  let hello = "\xf2\x48\xcd\xc9\xc9\x07\x00" in
+  [ case
+      "rsv1 is compression, once agreed"
+      ~deflate
+      [ frame ~rsv:4 Text hello ]
+      [ "Text Hello" ]
+  ; case
+      "and only on the first fragment"
+      ~deflate
+      [ frame ~final:false ~rsv:4 Text "\xf2\x48\xcd"
+      ; frame Continuation "\xc9\xc9\x07\x00"
+      ]
+      [ "Text Hello" ]
+  ; case "not agreed" [ frame ~rsv:4 Text hello ] [ "close 1002" ]
+  ; case "on a ping" ~deflate [ frame ~rsv:4 Ping "" ] [ "close 1002" ]
+  ; case
+      "on a continuation"
+      ~deflate
+      [ frame ~final:false Text "a"; frame ~rsv:4 Continuation "b" ]
+      [ "close 1002" ]
+  ; case "corrupt" ~deflate [ frame ~rsv:4 Text "\xff\xff\xff" ] [ "close 1007" ]
+  ]
+  @ List.map [ 1; 2; 3; 5; 6; 7 ] ~f:(fun rsv ->
+    case (sprintf "rsv %d" rsv) ~deflate [ frame ~rsv Text "" ] [ "close 1002" ])
+;;
+
+let bomb () =
+  let t = Deflate.of_params `Server [] |> Result.ok_or_failwith in
+  Deflate.compress t (String.make 1_000_000 'a')
+;;
+
+let sizes =
+  let a n = String.make n 'a' in
+  let big = [ "close 1009" ] in
+  [ case "at the limit" ~max_message_size:10 [ frame Text (a 10) ] [ "Text " ^ a 10 ]
+  ; case "over it" ~max_message_size:10 [ frame Text (a 11) ] big
+  ; case
+      "over it in fragments"
+      ~max_message_size:10
+      [ frame ~final:false Text (a 6); frame Continuation (a 6) ]
+      big
+  ; case "a header is enough" [ "\x82\x7f\x00\x00\x00\x10\x00\x00\x00\x00" ] big
+  ; case "a negative length" [ "\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xff" ] big
+  ; case "2^62" [ "\x82\x7f\x40\x00\x00\x00\x00\x00\x00\x00" ] big
+  ; case
+      "a zip bomb"
+      ~max_message_size:10_000
+      ~deflate
+      [ frame ~rsv:4 Text (bomb ()) ]
+      big
+  ]
+;;
 
 (* The stdlib's validator is the reference. Random bytes are seldom valid, so
    the pieces are characters, some of them broken. *)
@@ -89,7 +267,11 @@ let logs_are_escaped () =
 let () =
   run
     "fastws decoder"
-    [ ( "parts"
+    [ "messages", messages
+    ; "violations", test_case "fails fast" `Quick fails_fast :: violations
+    ; "reserved bits", reserved_bits
+    ; "sizes", sizes
+    ; ( "parts"
       , [ test_case "UTF-8" `Quick utf8_agrees_with_stdlib
         ; test_case "masking" `Quick mask_in_pieces
         ; test_case "random keys" `Quick keys_differ

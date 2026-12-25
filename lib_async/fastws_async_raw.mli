@@ -17,6 +17,10 @@ type err =
 val to_error : err -> Error.t
 val to_or_error : ('a, err) Deferred.Result.t -> 'a Deferred.Or_error.t
 
+(** What the peer sent, up to the first breach of the protocol, after which the
+    pipe is closed. *)
+type incoming = (Frame.t, Decoder.violation) Result.t Pipe.Reader.t
+
 (** [timeout] is how long the server has to answer the handshake. The
     compression returned is the one agreed on. *)
 val connect
@@ -25,11 +29,12 @@ val connect
   -> ?protocols:string list
   -> ?timeout:Time_ns.Span.t
   -> ?monitor:Monitor.t
+  -> max_message_size:int
   -> Logs.src
   -> Uri.t
   -> Async_uri.Chunk_reader.t
   -> Writer.t
-  -> ( Permessage_deflate.t option * Frame.t Pipe.Reader.t * Frame.t Pipe.Writer.t
+  -> ( Permessage_deflate.t option * incoming * Frame.t Pipe.Writer.t
        , err )
        Deferred.Result.t
 
@@ -45,13 +50,16 @@ val has_token : Headers.t -> string -> string -> bool
 (** The [Sec-WebSocket-Accept] a server answers to a [Sec-WebSocket-Key]. *)
 val accept_proof : string -> string
 
+(** The connection after the handshake, as the given role. *)
 val of_initialized
   :  ?monitor:Monitor.t
-  -> ?mask:bool
+  -> ?deflate:Permessage_deflate.t
+  -> max_message_size:int
+  -> [ `Client | `Server ]
   -> Logs.src
   -> Async_uri.Chunk_reader.t
   -> Writer.t
-  -> Frame.t Pipe.Reader.t * Frame.t Pipe.Writer.t
+  -> incoming * Frame.t Pipe.Writer.t
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker

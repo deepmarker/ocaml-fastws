@@ -17,9 +17,15 @@ type transport =
     (** [None] for plain TCP, and for a TLS engine that does not report it. *)
   }
 
-(** A WebSocket connection: the frames the peer sent, as ['r], and what to send,
-    as ['w]. Abstract so that what a connection carries can grow without every
-    consumer being rewritten: read it through {!r}, {!w} and {!transport}. *)
+(** A WebSocket connection: the messages the peer sent, as ['r], and what to
+    send, as ['w]. Abstract so that what a connection carries can grow without
+    every consumer being rewritten: read it through {!r}, {!w} and
+    {!transport}.
+
+    {b A message is a whole one}: a text or a binary message, defragmented,
+    decompressed and, for a text, valid UTF-8. Pings are answered, and a peer
+    that breaks the protocol is told so and disconnected, without the user
+    hearing of either. *)
 type ('r, 'w) t
 
 val r : ('r, _) t -> 'r Pipe.Reader.t
@@ -38,7 +44,29 @@ val of_pipes : ?transport:transport -> 'r Pipe.Reader.t -> 'w Pipe.Writer.t -> (
 (** [close t] closes both pipes. *)
 val close : (_, _) t -> unit
 
-(** [max_idle] declares the connection dead when the peer's application has
+(** {1 Options}
+
+    These are the optional arguments the functions below have in common.
+
+    [max_message_size], 100 MiB by default, is the largest message the peer may
+    send, all its fragments together and once decompressed. The connection is
+    closed with 1009 as soon as one is known to be larger. A message takes up to
+    six times its size in memory while it is put together, when it is compressed
+    and in fragments: a server that faces clients it does not trust wants a much
+    smaller limit.
+
+    [on_pong] is called on each pong, with the time it carries if it has one.
+
+    [on_close] is called once, with the first valid Close frame received from
+    the peer, before the pipes are closed. It is not called for an end of file
+    or a locally initiated close.
+
+    [monitor] gets the exceptions raised while receiving, by the functions given
+    here or by the socket.
+
+    [hb] sends a ping that often.
+
+    [max_idle] declares the connection dead when the peer's application has
     sent nothing -- no data, no application-level reply -- for that long,
     closing both pipes so the caller sees an ordinary disconnect and
     reconnects.
@@ -56,13 +84,16 @@ val close : (_, _) t -> unit
     a deadline here has to be sized against the venue's own application-level
     heartbeat rather than against [hb]. *)
 
+(** The {b server} side of a connection whose handshake is already done, by an
+    HTTP server for instance: what it sends is not masked, and what it receives
+    must be. The headers are those of the 101 answer, of which only
+    [Sec-WebSocket-Extensions] is read, for the compression agreed on.
+    @raise Invalid_argument if its permessage-deflate parameters are invalid. *)
 val of_initialized
   :  ?src:Logs.src
   -> ?transport:transport
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
-       (** Called once for the first valid Close frame received from the peer,
-      before the connection pipes are closed. It is not called for EOF or a
-      locally initiated close. *)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?monitor:Monitor.t
   -> ?hb:Time_ns.Span.t
@@ -89,6 +120,7 @@ val connect
   :  ?src:Logs.src
   -> ?transport:transport
   -> ?timeout:Time_ns.Span.t
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -109,6 +141,7 @@ val connect
 val with_connection
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -128,6 +161,7 @@ val with_connection
 val with_connection'
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -153,6 +187,7 @@ val to_frame_s : string -> Frame.t
 val connect_or_result
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -171,6 +206,7 @@ val connect_or_result
 val connect_or_error
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
+  -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -184,11 +220,11 @@ val connect_or_error
   -> Uri.t
   -> ('r, 'w) t Deferred.Or_error.t
 
-(** The server side: accept WebSocket upgrades on a socket (RFC 6455,
-    section 4.2). The connection a server gets is the same [('r, 'w) t] a
-    client gets from {!connect}, with outgoing frames unmasked as a server's
-    must be. permessage-deflate is not offered, which the RFC allows: clients
-    then exchange plain frames. *)
+(** {1 Server} *)
+
+(** Accept WebSocket upgrades on a socket (RFC 6455, section 4.2). The
+    connection a server gets is the same [('r, 'w) t] a client gets from
+    {!connect}. *)
 module Server : sig
   type request =
     { target : string (** path and query of the upgrade request *)
@@ -197,14 +233,16 @@ module Server : sig
 
   (** Read the client's upgrade request from [r], check it, and answer on [w]:
       101 and the connection on success; 426 (with the supported version) for
-      a [Sec-WebSocket-Version] other than 13; 400 for anything else that is
-      not an upgrade request. The request head is bounded (16 KiB).
+      a [Sec-WebSocket-Version] other than 13; 400 for anything else that is not an upgrade request.
+      The request head is bounded (16 KiB).
 
       [protocol] picks one of the subprotocols the client offered, in the
-      order offered; by default none is. [extra_headers] go on the 101. The
-      other optional arguments are those of {!of_initialized}. *)
+      order offered; by default none is.
+      [extra_headers] go on the 101. The other optional arguments are the
+      common ones, above. *)
   val accept
     :  ?src:Logs.src
+    -> ?max_message_size:int
     -> ?on_pong:(Time_ns.t option -> unit)
     -> ?on_close:(Close_frame.t -> unit)
     -> ?monitor:Monitor.t
@@ -219,10 +257,11 @@ module Server : sig
     -> (request * ('a, 'b) t) Deferred.Or_error.t
 
   (** A TCP server that runs [handler] on each accepted WebSocket connection
-      and closes the connection when it returns. Requests refused by
-      {!accept} are answered and reported to [on_refused]. *)
+      and closes the connection when it returns. Requests refused by {!accept}
+      are answered and reported to [on_refused]. *)
   val serve
     :  ?src:Logs.src
+    -> ?max_message_size:int
     -> ?on_pong:(Time_ns.t option -> unit)
     -> ?on_close:(Close_frame.t -> unit)
     -> ?monitor:Monitor.t
@@ -239,24 +278,6 @@ module Server : sig
 end
 
 module Raw = Fastws_async_raw
-
-(** Exposed only so the fragment reassembler can be tested: it is reached
-    in production through {!of_initialized} and a live socket, which is not
-    a thing a unit test can hold. *)
-module For_testing : sig
-  (** Feed frames through one connection's reassembler in order. [Ok None]
-      is a fragment absorbed, [Ok (Some f)] a message or control frame
-      handed on, and [Error] a protocol violation by the peer. *)
-  val reassemble
-    :  ?max_message_size:int
-    -> Fastws.Frame.t list
-    -> Fastws.Frame.t option Or_error.t list
-
-  (** Whether a frame's header passes the pre-reassembly check, on a
-      connection that did ([deflate:true]) or did not negotiate
-      permessage-deflate. [false] means the connection is failed with 1002. *)
-  val check_hdr : deflate:bool -> Fastws.Frame.t -> bool
-end
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker

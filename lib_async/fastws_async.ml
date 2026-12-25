@@ -9,9 +9,6 @@ module Time_ns = Time_ns_unix
 open Fastws
 open Fastws_async_raw
 
-(* As large as a frame can be. *)
-let default_max_message_size = 100 * 1024 * 1024
-
 module State = struct
   type state =
     | Open
@@ -20,37 +17,18 @@ module State = struct
     | Closed
 
   type t =
-    { buf : Buffer.t
-    ; mutable header : Header.t option
-    ; mutable conn_state : state
+    { mutable conn_state : state
     ; on_pong : Time_ns.t option -> unit
     ; on_close : Close_frame.t -> unit
     ; mutable dec : Permessage_deflate.t option
-    ; max_message_size : int
     ; mutable last_recv : Time_ns.t
       (** When a frame was last read from the peer, of any kind -- a pong, a
             close, a data frame. What {!liveness} watches. *)
     }
 
-  let create
-        ?(max_message_size = default_max_message_size)
-        ?dec
-        ?(on_pong = Fn.ignore)
-        ?(on_close = Fn.ignore)
-        ()
-    =
-    { buf = Buffer.create 4096
-    ; header = None
-    ; on_pong
-    ; on_close
-    ; conn_state = Open
-    ; dec
-    ; max_message_size
-    ; last_recv = Time_ns.now ()
-    }
+  let create ?dec ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
+    { on_pong; on_close; conn_state = Open; dec; last_recv = Time_ns.now () }
   ;;
-
-  let must_decompress st (h : Header.t) = Option.is_some st.dec && h.rsv = 4
 
   let close t =
     Option.iter t.dec ~f:Permessage_deflate.close;
@@ -58,107 +36,8 @@ module State = struct
   ;;
 end
 
-let decompress (st : State.t) dec payload =
-  match Permessage_deflate.decompress dec ~max_size:st.max_message_size payload with
-  | Ok _ as message -> message
-  | Error Too_big -> Or_error.error_string "message too big"
-  | Error (Corrupt why) -> Or_error.errorf "invalid compressed data: %s" why
-;;
-
-let reassemble (st : State.t) (t : Frame.t) =
-  match t, st.header with
-  (* Erroneous cases *)
-  | { header = { opcode; final = false; _ }; _ }, _ when Opcode.is_control opcode ->
-    Format.kasprintf Or_error.error_string "fragmented control frame"
-  | { header = { opcode; final = true; _ }; _ }, Some _
-    when not Opcode.(is_control opcode || is_continuation opcode) ->
-    Format.kasprintf Or_error.error_string "unfinished continuation"
-  | { header = { opcode = Continuation; _ }; _ }, None ->
-    Format.kasprintf Or_error.error_string "orphan continuation frame"
-  (* Continuation frames must not have RSV1 set *)
-  | { header = { opcode = Continuation; rsv; _ }; _ }, Some _ when rsv <> 0 ->
-    Format.kasprintf Or_error.error_string "continuation frame with RSV bits set"
-  (* Non-segmented frame *)
-  | { header = { final = true; _ } as h; payload }, None ->
-    (match payload with
-     | "" -> Ok (Some { Frame.header = h; payload = "" })
-     | payload when not (State.must_decompress st h) ->
-       let header = { h with length = String.length payload } in
-       Ok (Some { Frame.header; payload })
-     | payload ->
-       (* Decompress the payload *)
-       Option.value_map
-         st.dec
-         ~default:(Or_error.error_string "Compression context not available")
-         ~f:(fun dec ->
-           decompress st dec payload
-           |> Or_error.map ~f:(fun decompressed ->
-             let header = { h with length = String.length decompressed; rsv = 0 } in
-             Some { Frame.header; payload = decompressed })))
-  (* Non final first frame *)
-  | { header = { final = false; _ } as h; payload }, None ->
-    st.header <- Some h;
-    Buffer.clear st.buf;
-    Buffer.add_string st.buf payload;
-    Ok None
-  (* Control frame during fragmentation. RFC 6455 §5.4 lets a control frame
-     be injected between the fragments of a message, and §5.5 lets it carry
-     up to 125 bytes of payload -- a close reason, a ping body. Requiring an
-     empty payload here sent every other control frame to the catch-all
-     below, which asserted: a venue closing a connection with a reason while
-     a fragmented message was in flight took the worker down rather than
-     reporting the close. [r3_of_r2] is what rejects an oversized control
-     frame, so the length is not this function's business.
-
-     The fragmentation state is deliberately untouched: the control frame
-     passes through and the message it interrupted keeps reassembling. *)
-  | { header = { opcode; _ } as h; payload }, Some _ when Opcode.is_control opcode ->
-    Ok (Some { Frame.header = h; payload })
-  (* A limit on each frame is none on a message of any number of them. *)
-  | { header = { opcode = Continuation; _ }; payload }, Some _
-    when Buffer.length st.buf + String.length payload > st.max_message_size ->
-    Format.kasprintf Or_error.error_string "message too big"
-  (* Continuation frame *)
-  | { header = { opcode = Continuation; final; _ }; payload }, Some h ->
-    Buffer.add_string st.buf payload;
-    if not final
-    then Ok None
-    else (
-      st.header <- None;
-      let payload = Buffer.contents st.buf in
-      (* decompress or not based on the FIRST frame's header *)
-      if not (State.must_decompress st h)
-      then (
-        let length = String.length payload in
-        let header = { h with final = true; rsv = 0; length } in
-        Ok (Some { Frame.header; payload }))
-      else
-        (* Decompress the complete fragmented message *)
-        Option.value_map
-          st.dec
-          ~default:(Or_error.error_string "Compression context not available")
-          ~f:(fun dec ->
-            decompress st dec payload
-            |> Or_error.map ~f:(fun decompressed ->
-              let length = String.length decompressed in
-              let header = { h with final = true; rsv = 0; length } in
-              Some { Frame.header; payload = decompressed })))
-  (* A new non-final data frame while another message is still being
-     reassembled: the peer started a second message without finishing the
-     first, which RFC 6455 §5.4 forbids. Reported rather than asserted --
-     it is a statement about the peer, not about this code. *)
-  | { header = { opcode; _ }; _ }, Some _ ->
-    Format.kasprintf
-      Or_error.error_string
-      "interleaved message: %a began before the previous one finished"
-      Opcode.pp
-      opcode
-;;
-
 let r3_of_r2 src (st : State.t) ({ Frame.header; payload } as frame) =
   match header.opcode with
-  | _ when Opcode.is_control header.opcode && String.length payload >= 126 ->
-    Result.fail (Some (Status.ProtocolError, "control frame too big"))
   | Ping ->
     Ok (Some { frame with header = { header with opcode = Pong; mask = None } }, None)
   | Close ->
@@ -290,68 +169,28 @@ let decr_conn_state (st : State.t) =
       | Closed -> Closed)
 ;;
 
-(* RFC 6455 §5.2: a reserved bit set with no negotiated meaning MUST fail the
-   connection. RSV2 and RSV3 never have one here -- fastws negotiates no
-   extension that defines them -- so they are always a violation.
-
-   RSV1 is the compressed-message bit, and it has a meaning only once
-   permessage-deflate has actually been negotiated. Accepting it
-   unconditionally, as this used to, meant a peer could set it on a connection
-   with no extension at all and have the frame delivered to the application
-   still deflate-compressed, its header carrying an rsv the caller has no way
-   to interpret. Autobahn case 3.4 is exactly that, and it was the only failure
-   in the suite outside the UTF-8 section.
-
-   RFC 7692 §6.1 confines RSV1 further, to the first frame of a data message:
-   never on a control frame, which is never compressed, and never on a
-   continuation, which [reassemble] rejects separately. *)
-let check_hdr_before_reassemble (st : State.t) { Frame.header; payload = _ } =
-  Opcode.is_std header.opcode
-  &&
-  match header.rsv with
-  | 0 -> true
-  | 4 ->
-    Option.is_some st.dec
-    &&
-      (match header.opcode with
-      | Text | Binary -> true
-      | _ -> false)
-  | _ -> false
-;;
-
 exception Closing of Frame.t
 
-let reassemble_and_process src st of_frame w2 ret t =
-  match check_hdr_before_reassemble st t with
-  | false ->
-    raise (Closing (Frame.String.closef ~status:Status.ProtocolError "invalid header"))
-  | _ ->
-    (match reassemble st t with
-     | Error msg ->
-       Logs.err ~src (fun m -> m "reassemble error: %a" Error.pp msg);
-       raise
-         (Closing
-            (Frame.String.close
-               ~status:(Status.ProtocolError, Some ("\000\000" ^ Error.to_string_hum msg))
-               ()))
-     | Ok None -> ()
-     | Ok (Some fr) ->
-       Logs.debug ~src (fun m -> m "<- %a" Frame.pp fr);
-       (match r3_of_r2 src st fr with
-        | Error None ->
-          (* got a close frame *)
-          decr_conn_state st;
-          raise (Closing fr)
-        | Error (Some (status, msg)) ->
-          raise (Closing (Frame.String.closef ~status "%s" msg))
-        | Ok (for_w2, for_r3) ->
-          Option.iter for_w2 ~f:(Pipe.write_without_pushback_if_open w2);
-          Option.iter for_r3 ~f:(fun fr ->
-            (* Only a frame that reaches the application counts as liveness --
-               see {!liveness}. Text and Binary are the two that get here; a
-               native pong stops at [r3_of_r2] above and never does. *)
-            st.State.last_recv <- Time_ns.now ();
-            Queue.enqueue ret (of_frame fr))))
+let on_incoming src st of_frame w2 ret = function
+  | Error { Decoder.status; reason } ->
+    Logs.err ~src (fun m -> m "closing on a protocol violation: %s" reason);
+    raise (Closing (Frame.String.closef ~status "%s" reason))
+  | Ok fr ->
+    Logs.debug ~src (fun m -> m "<- %a" Frame.pp fr);
+    (match r3_of_r2 src st fr with
+     | Error None ->
+       (* got a close frame *)
+       decr_conn_state st;
+       raise (Closing fr)
+     | Error (Some (status, msg)) ->
+       raise (Closing (Frame.String.closef ~status "%s" msg))
+     | Ok (for_w2, for_r3) ->
+       Option.iter for_w2 ~f:(Pipe.write_without_pushback_if_open w2);
+       Option.iter for_r3 ~f:(fun fr ->
+         (* Only a frame that reaches the application counts as liveness: see
+            {!liveness}. *)
+         st.State.last_recv <- Time_ns.now ();
+         Queue.enqueue ret (of_frame fr)))
 ;;
 
 let mk_r3 ?monitor of_frame src st r2 w2 =
@@ -361,7 +200,7 @@ let mk_r3 ?monitor of_frame src st r2 w2 =
   in
   let transferf q =
     let ret = Queue.create () in
-    (try Queue.iter q ~f:(reassemble_and_process src st of_frame w2 ret) with
+    (try Queue.iter q ~f:(on_incoming src st of_frame w2 ret) with
      | Closing fr ->
        write_close st w2 fr;
        close_all ()
@@ -423,31 +262,23 @@ let close t =
 
 let default_log = Logs.Src.create "fastws.async"
 
-let dec_of_exts role exts =
-  let params =
-    List.Assoc.find ~equal:String.Caseless.equal exts Permessage_deflate.extension_name
-  in
-  Option.map params ~f:(fun params ->
-    match Permessage_deflate.of_params role params with
-    | Ok dec -> dec
-    | Error why -> invalid_arg ("Fastws_async: " ^ why))
-;;
+(* As large as a frame could be when frames were all that was limited. *)
+let default_max_message_size = 100 * 1024 * 1024
 
 let after_init
       ?transport
       ?hb
       ?max_idle
-      ?dec
+      ?deflate
       ?on_pong
       ?on_close
       ?monitor
       src
-      r2
-      w2
+      (r2, w2)
       of_frame
       to_frame
   =
-  let st = State.create ?dec ?on_pong ?on_close () in
+  let st = State.create ?dec:deflate ?on_pong ?on_close () in
   Option.iter hb ~f:(heartbeat src w2);
   Option.iter max_idle ~f:(fun span -> liveness src st span r2 w2);
   let r3 = mk_r3 ?monitor of_frame src st r2 w2 in
@@ -465,6 +296,7 @@ let connect
       ?(src = default_log)
       ?transport
       ?timeout
+      ?max_message_size:(max = default_max_message_size)
       ?on_pong
       ?on_close
       ?extra_headers
@@ -479,26 +311,49 @@ let connect
       of_frame
       to_frame
   =
-  connect ?timeout ?extra_headers ?extensions ?protocols ?monitor src url r w
-  >>|? fun (dec, r2, w2) ->
+  connect
+    ?timeout
+    ?extra_headers
+    ?extensions
+    ?protocols
+    ?monitor
+    ~max_message_size:max
+    src
+    url
+    r
+    w
+  >>|? fun (deflate, incoming, w2) ->
   after_init
     ?transport
     ?hb
     ?max_idle
-    ?dec
+    ?deflate
     ?on_pong
     ?on_close
     ?monitor
     src
-    r2
-    w2
+    (incoming, w2)
     of_frame
     to_frame
+;;
+
+let deflate_of_headers headers =
+  let params =
+    List.Assoc.find
+      (get_extensions headers)
+      Permessage_deflate.extension_name
+      ~equal:String.Caseless.equal
+  in
+  Option.map params ~f:(fun params ->
+    match Permessage_deflate.of_params `Server params with
+    | Ok deflate -> deflate
+    | Error why -> invalid_arg ("Fastws_async.of_initialized: " ^ why))
 ;;
 
 let of_initialized
       ?(src = default_log)
       ?transport
+      ?max_message_size:(max = default_max_message_size)
       ?on_pong
       ?on_close
       ?monitor
@@ -510,19 +365,17 @@ let of_initialized
       of_frame
       to_frame
   =
-  let dec = dec_of_exts `Server (get_extensions headers) in
-  let r2, w2 = of_initialized ?monitor src r w in
+  let deflate = deflate_of_headers headers in
   after_init
     ?transport
     ?hb
     ?max_idle
-    ?dec
+    ?deflate
     ?on_pong
     ?on_close
     ?monitor
     src
-    r2
-    w2
+    (of_initialized ?monitor ?deflate ~max_message_size:max `Server src r w)
     of_frame
     to_frame
 ;;
@@ -635,6 +488,7 @@ module Server = struct
 
   let accept
         ?(src = default_log)
+        ?max_message_size
         ?on_pong
         ?on_close
         ?monitor
@@ -651,6 +505,7 @@ module Server = struct
     let connection () =
       of_initialized
         ~src
+        ?max_message_size
         ?on_pong
         ?on_close
         ?monitor
@@ -684,6 +539,7 @@ module Server = struct
      WebSocket upgrade is answered and closed without reaching the handler. *)
   let serve
         ?src
+        ?max_message_size
         ?on_pong
         ?on_close
         ?monitor
@@ -700,6 +556,7 @@ module Server = struct
     Tcp.Server.create ~on_handler_error:`Ignore where (fun addr r w ->
       accept
         ?src
+        ?max_message_size
         ?on_pong
         ?on_close
         ?monitor
@@ -728,6 +585,7 @@ end
 let with_connection
       ?src
       ?timeout
+      ?max_message_size
       ?on_pong
       ?on_close
       ?extra_headers
@@ -745,6 +603,7 @@ let with_connection
   =
   connect
     ?timeout
+    ?max_message_size
     ?on_pong
     ?on_close
     ?extra_headers
@@ -775,6 +634,7 @@ let with_connection
 let with_connection'
       ?src
       ?timeout
+      ?max_message_size
       ?on_pong
       ?on_close
       ?extra_headers
@@ -793,6 +653,7 @@ let with_connection'
   Fastws_async_raw.to_or_error
     (with_connection
        ?timeout
+       ?max_message_size
        ?on_pong
        ?on_close
        ?extra_headers
@@ -816,6 +677,7 @@ let to_frame_s msg = Frame.String.textf "%s" msg
 let connect_or_result
       ?src
       ?timeout
+      ?max_message_size
       ?on_pong
       ?on_close
       ?extra_headers
@@ -842,6 +704,7 @@ let connect_or_result
         connect
           ~transport:{ socket = s; tls }
           ?timeout
+          ?max_message_size
           ?on_pong
           ?on_close
           ?extra_headers
@@ -887,6 +750,7 @@ let connect_or_result
 let connect_or_error
       ?src
       ?timeout
+      ?max_message_size
       ?on_pong
       ?on_close
       ?extra_headers
@@ -903,6 +767,7 @@ let connect_or_error
     connect_or_result
       ?src
       ?timeout
+      ?max_message_size
       ?on_pong
       ?on_close
       ?extra_headers
@@ -936,29 +801,3 @@ module Raw = Fastws_async_raw
    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   ---------------------------------------------------------------------------*)
-
-module For_testing = struct
-  (* Drive the fragment reassembler over a sequence of frames on one
-     connection state, which is otherwise unreachable from a test: it lives
-     behind [of_initialized] and a real socket. *)
-  let reassemble ?max_message_size frames =
-    let st = State.create ?max_message_size () in
-    List.map frames ~f:(fun frame -> reassemble st frame)
-  ;;
-
-  (* Whether a header is acceptable on a connection that did or did not
-     negotiate permessage-deflate. The check is otherwise reachable only
-     behind [of_initialized] and a real socket, and what it accepts depends on
-     negotiation state that a caller cannot reach at all. *)
-  let check_hdr ~deflate frame =
-    let dec =
-      Option.some_if deflate ()
-      |> Option.bind ~f:(fun () ->
-        dec_of_exts `Client [ Permessage_deflate.extension_name, [] ])
-    in
-    let st = State.create ?dec () in
-    let ok = check_hdr_before_reassemble st frame in
-    State.close st;
-    ok
-  ;;
-end

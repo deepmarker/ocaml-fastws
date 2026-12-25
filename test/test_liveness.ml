@@ -38,11 +38,11 @@ let with_peer ?hb ?max_idle f =
      misleading way to test the peer's behaviour. *)
   don't_wait_for (Pipe.iter_without_pushback from_client_r ~f:ignore);
   don't_wait_for (Pipe.iter_without_pushback (Fastws_async.r conn) ~f:ignore);
-  let send frame =
-    let buf = Faraday.create 256 in
-    Fastws.Header.serialize buf frame.Fastws.Frame.header;
-    Faraday.write_string buf frame.Fastws.Frame.payload;
-    Pipe.write_if_open to_client_w (Faraday.serialize_to_string buf)
+  (* The connection is a server's, whose peer masks what it sends. *)
+  let send (frame : Fastws.Frame.t) =
+    let header = { frame.header with mask = Some "\001\002\003\004" } in
+    let bytes = Fastws.Frame.to_bytes { frame with header } in
+    Pipe.write_if_open to_client_w (Bytes.to_string bytes)
   in
   (* A wrong answer here must fail, not hang: once the connection is torn down
      nothing drains [to_client_w], so a [send] in a loop that should have

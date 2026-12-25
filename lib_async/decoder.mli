@@ -1,0 +1,43 @@
+(** The receiving half of the protocol: bytes in, whole messages out. It checks
+    frames and text as RFC 6455 asks of a receiver, unmasks, joins fragments and
+    decompresses. The payload of a Close is left to {!Close_frame.of_payload}. No
+    I/O, and no assumption on how the bytes are cut. *)
+
+open Core
+open Fastws
+
+type t
+
+(** Why the connection must be failed, as the Close frame is to say it. *)
+type violation =
+  { status : Status.t
+  ; reason : string
+  }
+
+(** [create role ~max_message_size] decodes what the peer of a [role] sends: a
+    server's peer masks its frames, a client's does not. [deflate] is the
+    permessage-deflate agreement, when there is one. A message is failed with
+    1009 once it is known to be over [max_message_size], compressed or not. *)
+val create
+  :  ?deflate:Permessage_deflate.t
+  -> max_message_size:int
+  -> [ `Client | `Server ]
+  -> t
+
+(** What to do with the rest of a chunk, as [Reader.read_one_chunk_at_a_time]
+    takes it. *)
+type progress =
+  [ `Continue
+  | `Consumed of int * [ `Need of int | `Need_unknown ]
+  ]
+
+(** Decode the next [len] bytes, calling [f] on each message and control frame
+    they complete, in order. A message comes as one final frame, unmasked and
+    decompressed. After an error, [t] must not be used again. *)
+val feed
+  :  t
+  -> Bigstring.t
+  -> pos:int
+  -> len:int
+  -> f:(Frame.t -> unit)
+  -> (progress, violation) Result.t

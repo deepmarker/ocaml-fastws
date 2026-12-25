@@ -29,6 +29,14 @@ type parse_result =
   | `Ok of t * int
   ]
 
+(* A length above [max_int], or with the top bit RFC 6455 reserves, must not wrap
+   around to a small one: whatever limit the caller has, it is over it. *)
+let get_length64 buf pos =
+  Bigstringaf.get_int64_be buf pos
+  |> Int64.unsigned_to_int
+  |> Option.value ~default:max_int
+;;
+
 let parse_aux buf pos len =
   let get_finmask c = Char.code c land 0x80 <> 0 in
   let get_rsv c = (Char.code c lsr 4) land 0x7 in
@@ -59,15 +67,13 @@ let parse_aux buf pos len =
     if len < 10
     then `Need 10
     else (
-      let length = Bigstringaf.get_int64_be buf (pos + 2) in
-      let length = Int64.to_int length in
+      let length = get_length64 buf (pos + 2) in
       `Ok (create ~final ~rsv ~length opcode, 10))
   | 127, true ->
     if len < 14
     then `Need 14
     else (
-      let length = Bigstringaf.get_int64_be buf (pos + 2) in
-      let length = Int64.to_int length in
+      let length = get_length64 buf (pos + 2) in
       let mask = Bigstringaf.substring buf ~off:(pos + 10) ~len:4 in
       `Ok (create ~final ~rsv ~length ~mask opcode, 14))
   | length, true ->

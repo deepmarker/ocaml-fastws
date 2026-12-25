@@ -32,6 +32,8 @@ let to_error : err -> Error.t = function
 
 let to_or_error d = Deferred.Result.map_error d ~f:to_error
 
+type incoming = (Frame.t, Decoder.violation) Result.t Pipe.Reader.t
+
 let merge_headers h1 h2 =
   Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
 ;;
@@ -241,122 +243,33 @@ let write_frame ~mask src w (frame : Frame.t) =
   Writer.write_bytes w (Frame.to_bytes frame)
 ;;
 
-module St = struct
-  type t =
-    { h : Header.t
-    ; payload : bytes
-    ; mutable pos : int
-    }
-
-  let create h =
-    let payload = Bytes.create h.Header.length in
-    { h; payload; pos = 0 }
-  ;;
-
-  let write w { h = header; payload; _ } =
-    Option.iter header.mask ~f:(fun key ->
-      Mask.apply key ~offset:0 payload ~pos:0 ~len:(Bytes.length payload));
-    let payload = Bytes.unsafe_to_string ~no_mutation_while_string_reachable:payload in
-    Pipe.write_without_pushback_if_open w { Frame.header; payload }
-  ;;
-end
-
-module ChunkSt = struct
-  type t =
-    { mutable current_header : St.t option
-    ; mutable consumed : int
-    }
-end
-
-let read_payload buf ~pos ~len ~(state : ChunkSt.t) ~w (st : St.t) =
-  let wanted_len = Bytes.length st.payload - st.pos in
-  let will_read = min (len - state.consumed) wanted_len in
-  Bigstring.To_bytes.blit
-    ~src:buf
-    ~src_pos:(pos + state.consumed)
-    ~dst:st.payload
-    ~dst_pos:st.pos
-    ~len:will_read;
-  st.pos <- st.pos + will_read;
-  state.consumed <- state.consumed + will_read;
-  let missing_len = wanted_len - will_read in
-  if missing_len > 0
-  then `Consumed (state.consumed, `Need missing_len)
-  else if Pipe.is_closed w
-  then `Stop ()
-  else (
-    St.write w st;
-    state.current_header <- None;
-    `Continue)
-;;
-
-let read_header _src buf ~pos ~len ~(state : ChunkSt.t) ~w =
-  match len - state.consumed with
-  | 0 -> `Continue
-  | 1 -> `Consumed (state.consumed, `Need 2)
-  | _ ->
-    (match Header.parse buf ~pos:(pos + state.consumed) ~len:(len - state.consumed) with
-     | `Need n -> `Consumed (state.consumed, `Need n)
-     | `Ok (h, read) ->
-       state.consumed <- state.consumed + read;
-       if h.length = 0
-       then
-         if Pipe.is_closed w
-         then `Stop ()
-         else (
-           Pipe.write_without_pushback w { Frame.header = h; payload = "" };
-           `Continue)
-       else (
-         (* check header validity *)
-         (* Logs.debug ~src (fun m -> m "%a" Header.pp h) ; *)
-         let valid =
-           h.rsv land 3 = 0
-           && Opcode.is_std h.opcode
-           && h.length > 0
-           && h.length < 100 * 1024 * 1024
-         in
-         if not valid
-         then raise_s [%message "invalid header" ~hdr:(h : Header.t)]
-         else state.current_header <- Some (St.create h);
-         `Continue))
-;;
-
-let handle_chunk src w =
-  let state = { ChunkSt.current_header = None; consumed = 0 } in
+(* Decode chunks into [w] until the peer breaks the protocol, which is the last
+   thing [w] gets. Once [w] is closed what still comes in is dropped: the
+   reader goes on, so that the socket is closed by the writer, after the Close
+   frame, and not under it. *)
+let handle_chunk decoder w =
+  let deliver frame = Pipe.write_without_pushback_if_open w (Ok frame) in
   fun buf ~pos ~len ->
-    let rec process_loop () =
-      if state.consumed >= len
-      then `Continue
-      else (
-        match state.current_header with
-        | None ->
-          (match read_header src buf ~pos ~len ~state ~w with
-           | `Continue -> process_loop ()
-           | other -> other)
-        | Some st ->
-          (match read_payload buf ~pos ~len ~state ~w st with
-           | `Continue -> process_loop ()
-           | other -> other))
-    in
-    state.consumed <- 0;
-    match process_loop () with
-    | exception _ -> return (`Stop ())
-    | result -> Pipe.pushback w >>= fun () -> return result
+    if Pipe.is_closed w
+    then return `Continue
+    else (
+      match Decoder.feed decoder buf ~pos ~len ~f:deliver with
+      | Ok progress ->
+        Pipe.pushback w >>| fun () -> (progress :> _ Reader.handle_chunk_result)
+      | Error violation ->
+        Pipe.write_without_pushback_if_open w (Error violation);
+        Pipe.close w;
+        return `Continue)
 ;;
 
-let mk_r2 src r w =
-  (* This should return when the connection is closed. But in
-     practice, it does not work well, i.e. the connection can be dead
-     and this does not return. *)
-  (* if w is closed, then [handle_chunk] will complete and [finally]
-     below will be triggered. *)
+let mk_r2 src decoder r w =
   (* [handle_chunk] does not raise, but the read itself does when the
      socket fails (a reset, an aborted connection), where a hang-up is a
      plain end of file. Either ends the connection: the frame pipe closes
      at once, as on end of file. Raising instead would leave the pipe open
      ([close_on_exception:false]) until a write failed, and the user
      would hear nothing of the dead connection until then. *)
-  let handle_chunk = handle_chunk src w in
+  let handle_chunk = handle_chunk decoder w in
   let read () =
     Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk |> Deferred.ignore_m
   in
@@ -369,7 +282,7 @@ let mk_r2 src r w =
        | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn))
 ;;
 
-let mk_w2 ?monitor mask src w r =
+let mk_w2 ?monitor ~mask src w r =
   let downstream_flushed () =
     match Pipe.is_closed r with
     | true -> return `Reader_closed (* Not sure if this is correct. *)
@@ -407,12 +320,29 @@ let mk_w2 ?monitor mask src w r =
          ])
 ;;
 
-let of_initialized ?monitor ?(mask = false) src r w =
-  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src r)
-  , Pipe.create_writer (mk_w2 ?monitor mask src w) )
+let of_initialized ?monitor ?deflate ~max_message_size role src r w =
+  let decoder = Decoder.create ?deflate ~max_message_size role in
+  let mask =
+    match role with
+    | `Client -> true
+    | `Server -> false
+  in
+  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src decoder r)
+  , Pipe.create_writer (mk_w2 ?monitor ~mask src w) )
 ;;
 
-let connect ?extra_headers ?extensions ?protocols ?timeout ?monitor src url r w =
+let connect
+      ?extra_headers
+      ?extensions
+      ?protocols
+      ?timeout
+      ?monitor
+      ~max_message_size
+      src
+      url
+      r
+      w
+  =
   let answer = handshake ?extra_headers ?extensions ?protocols src url r w in
   (match timeout with
    | None -> answer
@@ -428,7 +358,7 @@ let connect ?extra_headers ?extensions ?protocols ?timeout ?monitor src url r w 
     don't_wait_for (Writer.close w);
     res
   | Ok deflate ->
-    let r2, w2 = of_initialized ?monitor ~mask:true src r w in
+    let r2, w2 = of_initialized ?monitor ?deflate ~max_message_size `Client src r w in
     Ok (deflate, r2, w2)
 ;;
 

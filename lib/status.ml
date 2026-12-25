@@ -68,5 +68,5 @@ let to_string t =
 let of_payload buf =
   match String.length buf with
   | 0 | 1 -> None
-  | _ -> Some (of_int (String.get_int16_be buf 0))
+  | _ -> Some (of_int (String.get_uint16_be buf 0))
 ;;

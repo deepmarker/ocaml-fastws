@@ -11,13 +11,6 @@
  (modules test_decoder)
  (preprocess
   (pps ppx_jane))
- (libraries core fastws alcotest))
-
-(test
- (name test_reassemble)
- (modules test_reassemble)
- (preprocess
-  (pps ppx_jane))
  (libraries core fastws fastws-async alcotest))
 
 (test
@@ -60,7 +53,7 @@
  (modules test_liveness)
  (preprocess
   (pps ppx_jane))
- (libraries core async faraday httpun fastws fastws-async))
+ (libraries core async httpun fastws fastws-async))
 
 (test
  (name test_server)

@@ -95,7 +95,9 @@ module Header : sig
     | `Ok of t * int
     ]
 
+  (** A length that does not fit an [int] is parsed as [max_int]. *)
   val parse : ?pos:int -> ?len:int -> Bigstringaf.t -> parse_result
+
   val serialize : Faraday.t -> t -> unit
 end
 
