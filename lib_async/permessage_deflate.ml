@@ -6,167 +6,272 @@ module Lo = (val Logs.src_log src : Logs.LOG)
 
 external inflate_reset : Zlib.stream -> unit = "fastws_inflate_reset"
 external deflate_reset : Zlib.stream -> unit = "fastws_deflate_reset"
+external inflate_continue : Zlib.stream -> unit = "fastws_inflate_continue"
 
+external deflate_set_window
+  :  Zlib.stream
+  -> int
+  -> int
+  -> unit
+  = "fastws_deflate_set_window"
+
+type params = (string * string option) list
+
+let extension_name = "permessage-deflate"
+
+module Agreement = struct
+  type t =
+    { server_no_context_takeover : bool
+    ; client_no_context_takeover : bool
+    ; server_max_window_bits : int option
+    ; client_max_window_bits : int option
+    }
+
+  let default =
+    { server_no_context_takeover = false
+    ; client_no_context_takeover = false
+    ; server_max_window_bits = None
+    ; client_max_window_bits = None
+    }
+  ;;
+
+  let max_window_bits = 15
+
+  let window_bits value =
+    let digits = String.strip value ~drop:(Char.equal '"') in
+    List.range 8 max_window_bits ~stop:`inclusive
+    |> List.find ~f:(fun bits -> String.equal (Int.to_string bits) digits)
+  ;;
+
+  (* A parameter given twice, unknown, or with a value it cannot have makes the
+     whole offer, or answer, invalid (RFC 7692, section 7.1). Only an offer may
+     name [client_max_window_bits] without a value: the client can limit its
+     window, to whatever the server picks. *)
+  let add ~is_offer t (name, value) =
+    match String.lowercase name, value, t with
+    | "server_no_context_takeover", None, { server_no_context_takeover = false; _ } ->
+      Ok { t with server_no_context_takeover = true }
+    | "client_no_context_takeover", None, { client_no_context_takeover = false; _ } ->
+      Ok { t with client_no_context_takeover = true }
+    | "client_max_window_bits", None, { client_max_window_bits = None; _ } when is_offer
+      -> Ok { t with client_max_window_bits = Some max_window_bits }
+    | "server_max_window_bits", Some value, { server_max_window_bits = None; _ }
+      when Option.is_some (window_bits value) ->
+      Ok { t with server_max_window_bits = window_bits value }
+    | "client_max_window_bits", Some value, { client_max_window_bits = None; _ }
+      when Option.is_some (window_bits value) ->
+      Ok { t with client_max_window_bits = window_bits value }
+    | _ -> Error (sprintf "invalid %s parameter %S" extension_name name)
+  ;;
+
+  let of_params ~is_offer params =
+    List.fold_result params ~init:default ~f:(add ~is_offer)
+  ;;
+end
+
+(* zlib has no raw deflate with a window of 256 bytes. *)
+let min_deflate_window_bits = 9
+
+(* The answer repeats what the offer asks of the server. What the offer lets the
+   server ask of the client (a smaller window, no context) would only save
+   memory here, so it is not asked. *)
+let answer { Agreement.server_no_context_takeover; server_max_window_bits; _ } =
+  let no_context_takeover =
+    if server_no_context_takeover then [ "server_no_context_takeover", None ] else []
+  in
+  let window =
+    Option.map server_max_window_bits ~f:(fun bits ->
+      "server_max_window_bits", Some (Int.to_string bits))
+  in
+  no_context_takeover @ Option.to_list window
+;;
+
+let accept_offer (name, params) =
+  match String.Caseless.equal name extension_name with
+  | false -> None
+  | true ->
+    (match Agreement.of_params ~is_offer:true params with
+     | Error _ -> None
+     | Ok { server_max_window_bits = Some bits; _ } when bits < min_deflate_window_bits ->
+       None
+     | Ok offer -> Some (answer offer))
+;;
+
+let accept offers = List.find_map offers ~f:accept_offer
+
+(* The streams are made when first used: compressing takes 256 KiB of zlib's
+   memory, and most connections here never send a compressed message. *)
 type t =
-  { inflate_stream : Zlib.stream
-  ; deflate_stream : Zlib.stream
-  ; mutable output_buffer : Bytes.t
-  ; mutable output_pos : int
-  ; input_buffer : Buffer.t
-  ; input_chunk : Bytes.t
-  ; client_no_takeover : bool
-  ; server_no_takeover : bool
-  ; role : [ `Client | `Server ]
+  { inflate : Zlib.stream Lazy.t
+  ; deflate : Zlib.stream Lazy.t
+  ; reset_inflate : bool
+  ; reset_deflate : bool
+  ; mutable output : Bytes.t
+  ; mutable filled : int
   }
 
-let create ?(client_no_takeover = false) ?(server_no_takeover = false) role =
-  { inflate_stream = Zlib.inflate_init false
-  ; deflate_stream = Zlib.deflate_init 6 false
-  ; (* level 6, no zlib header *)
-    output_buffer = Bytes.create (16 * 1024)
-  ; output_pos = 0
-  ; input_buffer = Buffer.create 4096
-  ; input_chunk = Bytes.create 4096
-  ; client_no_takeover
-  ; server_no_takeover
-  ; role
-  }
+let compression_level = 6
+
+let deflate_stream window_bits =
+  let stream = Zlib.deflate_init compression_level false in
+  if window_bits < Agreement.max_window_bits
+  then deflate_set_window stream compression_level window_bits;
+  stream
+;;
+
+let create ~reset_inflate ~reset_deflate ~window_bits =
+  if window_bits < min_deflate_window_bits
+  then Error (sprintf "no support for a window of %d bits" window_bits)
+  else
+    Ok
+      { inflate = lazy (Zlib.inflate_init false)
+      ; deflate = lazy (deflate_stream window_bits)
+      ; reset_inflate
+      ; reset_deflate
+      ; output = Bytes.create 0
+      ; filled = 0
+      }
+;;
+
+let of_agreement role (agreement : Agreement.t) =
+  Lo.debug (fun m ->
+    m
+      "context takeover: client %b, server %b"
+      (not agreement.client_no_context_takeover)
+      (not agreement.server_no_context_takeover));
+  let bits = Option.value ~default:Agreement.max_window_bits in
+  match role with
+  | `Client ->
+    create
+      ~reset_inflate:agreement.server_no_context_takeover
+      ~reset_deflate:agreement.client_no_context_takeover
+      ~window_bits:(bits agreement.client_max_window_bits)
+  | `Server ->
+    create
+      ~reset_inflate:agreement.client_no_context_takeover
+      ~reset_deflate:agreement.server_no_context_takeover
+      ~window_bits:(bits agreement.server_max_window_bits)
 ;;
 
 let of_params role params =
-  let client_no_takeover =
-    List.Assoc.mem params ~equal:String.Caseless.equal "client_no_context_takeover"
-  in
-  let server_no_takeover =
-    List.Assoc.mem params ~equal:String.Caseless.equal "server_no_context_takeover"
-  in
-  Lo.debug (fun m ->
-    m
-      "initializing context: client_no_takeover: %b, server_no_takeover: %b"
-      client_no_takeover
-      server_no_takeover);
-  create ~client_no_takeover ~server_no_takeover role
+  Result.bind (Agreement.of_params ~is_offer:false params) ~f:(of_agreement role)
 ;;
 
-let should_reset_inflate t =
-  match t.role with
-  | `Client -> t.server_no_takeover
-  | `Server -> t.client_no_takeover
+let end_stream stream end_ =
+  if Lazy.is_val stream
+  then (
+    try end_ (force stream) with
+    | Zlib.Error (what, msg) -> Lo.debug (fun m -> m "%s on close: %s" what msg))
 ;;
-
-let should_reset_deflate t =
-  match t.role with
-  | `Client -> t.client_no_takeover
-  | `Server -> t.server_no_takeover
-;;
-
-let close_inflate_stream stream =
-  try Zlib.inflate_end stream with
-  | Zlib.Error ("Zlib.inflateEnd", msg) ->
-    Lo.debug (fun m -> m "Ignoring inflate cleanup error: %s" msg)
-;;
-
-let close_deflate_stream stream =
-  try Zlib.deflate_end stream with
-  | Zlib.Error ("Zlib.deflateEnd", msg) ->
-    Lo.debug (fun m -> m "Ignoring deflate cleanup error: %s" msg)
-;;
-
-let reset_inflate t = if should_reset_inflate t then inflate_reset t.inflate_stream
-let reset_deflate t = if should_reset_deflate t then deflate_reset t.deflate_stream
 
 let close t =
-  close_inflate_stream t.inflate_stream;
-  close_deflate_stream t.deflate_stream
+  end_stream t.inflate Zlib.inflate_end;
+  end_stream t.deflate Zlib.deflate_end
 ;;
 
-let ensure_output_capacity t =
-  if t.output_pos = Bytes.length t.output_buffer
+(* One output buffer serves every message of the connection. It starts small,
+   and does not stay large because one message was. *)
+let initial_output = 16 * 1024
+let max_kept_output = 1024 * 1024
+
+let make_room t =
+  if t.filled = Bytes.length t.output
   then (
-    let next = Bytes.create (2 * Bytes.length t.output_buffer) in
-    Bytes.blit ~src:t.output_buffer ~src_pos:0 ~dst:next ~dst_pos:0 ~len:t.output_pos;
-    t.output_buffer <- next)
+    let larger = Bytes.create (Int.max initial_output (2 * t.filled)) in
+    Bytes.blit ~src:t.output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.filled;
+    t.output <- larger)
 ;;
 
-let inflate_segment t ~max_size input =
-  let input_len = String.length input in
-  let rec loop pos =
-    ensure_output_capacity t;
-    let remaining = input_len - pos in
-    let output_available = Bytes.length t.output_buffer - t.output_pos in
-    let _finished, used_in, used_out =
+let take_output t ~len =
+  let message = Bytes.To_string.sub t.output ~pos:0 ~len in
+  t.filled <- 0;
+  if Bytes.length t.output > max_kept_output then t.output <- Bytes.create 0;
+  message
+;;
+
+(* A sync flush ends on these four bytes, which are not sent. *)
+let flush_marker = "\x00\x00\xff\xff"
+
+exception Over_max_size
+
+let inflate_all t ~max_size input =
+  let stream = force t.inflate in
+  let len = String.length input in
+  let rec go pos =
+    make_room t;
+    let room = Bytes.length t.output - t.filled in
+    let ended, used, produced =
       Zlib.inflate_string
-        t.inflate_stream
+        stream
         input
         pos
-        remaining
-        t.output_buffer
-        t.output_pos
-        output_available
+        (len - pos)
+        t.output
+        t.filled
+        room
         Zlib.Z_SYNC_FLUSH
     in
-    t.output_pos <- t.output_pos + used_out;
-    if t.output_pos > max_size then failwith "message too big";
-    let pos = pos + used_in in
-    if pos < input_len || used_out = output_available
+    t.filled <- t.filled + produced;
+    if t.filled > max_size then raise Over_max_size;
+    if ended then inflate_continue stream;
+    let pos = pos + used in
+    if pos < len || produced = room
     then (
-      if used_in = 0 && used_out = 0 then failwith "Decompression stalled";
-      loop pos)
+      if used = 0 && produced = 0 && not ended then failwith "decompression stalled";
+      go pos)
   in
-  loop 0
+  go 0
 ;;
 
-let decompress_exn t ~max_size compressed =
-  t.output_pos <- 0;
-  inflate_segment t ~max_size compressed;
-  inflate_segment t ~max_size "\x00\x00\xff\xff";
-  reset_inflate t;
-  Stdlib.Bytes.sub_string t.output_buffer 0 t.output_pos
+type error =
+  | Too_big
+  | Corrupt of string
+
+let decompress t ~max_size compressed =
+  t.filled <- 0;
+  match
+    inflate_all t ~max_size compressed;
+    inflate_all t ~max_size flush_marker;
+    if t.reset_inflate then inflate_reset (force t.inflate)
+  with
+  | () -> Ok (take_output t ~len:t.filled)
+  | exception Over_max_size -> Error Too_big
+  | exception (Zlib.Error (_, msg) | Failure msg) -> Error (Corrupt msg)
 ;;
 
-let compress_exn t data =
-  Buffer.clear t.input_buffer;
-  let input_len = String.length data in
-  let rec flush_loop () =
-    let _finished, _, used_out =
-      Zlib.deflate
-        t.deflate_stream
-        (Bytes.create 0)
-        0
-        0
-        t.input_chunk
-        0
-        (Bytes.length t.input_chunk)
+let deflate_all t input =
+  let stream = force t.deflate in
+  let len = String.length input in
+  let rec go pos =
+    make_room t;
+    let room = Bytes.length t.output - t.filled in
+    let _, used, produced =
+      Zlib.deflate_string
+        stream
+        input
+        pos
+        (len - pos)
+        t.output
+        t.filled
+        room
         Zlib.Z_SYNC_FLUSH
     in
-    Buffer.add_subbytes t.input_buffer t.input_chunk ~pos:0 ~len:used_out;
-    if used_out > 0 then flush_loop ()
+    t.filled <- t.filled + produced;
+    (* zlib is done when it leaves room. *)
+    if produced = room then go (pos + used)
   in
-  let finish () =
-    flush_loop ();
-    (* Remove trailing 0x00 0x00 0xff 0xff *)
-    let compressed = Buffer.contents t.input_buffer in
-    let len = String.length compressed in
-    reset_deflate t;
-    if len >= 4 && String.(suffix compressed 4 = "\x00\x00\xff\xff")
-    then String.sub compressed ~pos:0 ~len:(len - 4)
-    else compressed
-  in
-  let rec continue pos =
-    let remaining = input_len - pos in
-    let _finished, used_in, used_out =
-      Zlib.deflate
-        t.deflate_stream
-        (Bytes.unsafe_of_string_promise_no_mutation data)
-        pos
-        remaining
-        t.input_chunk
-        0
-        (Bytes.length t.input_chunk)
-        Zlib.Z_NO_FLUSH
-    in
-    Buffer.add_subbytes t.input_buffer t.input_chunk ~pos:0 ~len:used_out;
-    loop (pos + used_in)
-  and loop pos = if pos >= input_len then finish () else continue pos in
-  loop 0
+  go 0
+;;
+
+(* What an empty message compresses to (RFC 7692, section 7.2.3.6). zlib is not
+   asked: with nothing new to flush it outputs nothing, not even the marker. *)
+let compressed_empty = "\x00"
+
+let compress t = function
+  | "" -> compressed_empty
+  | message ->
+    t.filled <- 0;
+    deflate_all t message;
+    if t.reset_deflate then deflate_reset (force t.deflate);
+    take_output t ~len:(t.filled - String.length flush_marker)
 ;;

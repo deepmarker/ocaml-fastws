@@ -59,8 +59,10 @@ module State = struct
 end
 
 let decompress (st : State.t) dec payload =
-  Or_error.try_with (fun () ->
-    Permessage_deflate.decompress_exn dec ~max_size:st.max_message_size payload)
+  match Permessage_deflate.decompress dec ~max_size:st.max_message_size payload with
+  | Ok _ as message -> message
+  | Error Too_big -> Or_error.error_string "message too big"
+  | Error (Corrupt why) -> Or_error.errorf "invalid compressed data: %s" why
 ;;
 
 let reassemble (st : State.t) (t : Frame.t) =
@@ -386,7 +388,7 @@ let mk_w3 (st : State.t) to_frame w2 =
         match frame.Frame.header.opcode with
         | Text | Binary ->
           (* Compress text/binary frames. *)
-          let compressed = Permessage_deflate.compress_exn dec frame.Frame.payload in
+          let compressed = Permessage_deflate.compress dec frame.Frame.payload in
           Frame.with_compressed_payload frame compressed
         | _ -> frame
       in
@@ -415,9 +417,14 @@ type ('r, 'w) t =
 let of_pipes ?transport r w = { r; w; transport }
 let default_log = Logs.Src.create "fastws.async"
 
-let dec_of_exts exts =
-  let params = List.Assoc.find ~equal:String.Caseless.equal exts "permessage-deflate" in
-  Option.map ~f:(Permessage_deflate.of_params `Client) params
+let dec_of_exts role exts =
+  let params =
+    List.Assoc.find ~equal:String.Caseless.equal exts Permessage_deflate.extension_name
+  in
+  Option.map params ~f:(fun params ->
+    match Permessage_deflate.of_params role params with
+    | Ok dec -> dec
+    | Error why -> invalid_arg ("Fastws_async: " ^ why))
 ;;
 
 let after_init
@@ -467,7 +474,7 @@ let connect
   =
   connect ?extra_headers ?extensions ?protocols ?monitor src url r w
   >>|? fun (exts, r2, w2) ->
-  let dec = dec_of_exts exts in
+  let dec = dec_of_exts `Client exts in
   after_init
     ?transport
     ?hb
@@ -497,8 +504,7 @@ let of_initialized
       of_frame
       to_frame
   =
-  let exts = get_extensions headers in
-  let dec = dec_of_exts exts in
+  let dec = dec_of_exts `Server (get_extensions headers) in
   let r2, w2 = of_initialized ?monitor src r w in
   after_init
     ?transport
@@ -948,7 +954,11 @@ module For_testing = struct
      behind [of_initialized] and a real socket, and what it accepts depends on
      negotiation state that a caller cannot reach at all. *)
   let check_hdr ~deflate frame =
-    let dec = if deflate then Some (Permessage_deflate.of_params `Client []) else None in
+    let dec =
+      Option.some_if deflate ()
+      |> Option.bind ~f:(fun () ->
+        dec_of_exts `Client [ Permessage_deflate.extension_name, [] ])
+    in
     let st = State.create ?dec () in
     let ok = check_hdr_before_reassemble st frame in
     State.close st;

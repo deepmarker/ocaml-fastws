@@ -1,50 +1,138 @@
 open Core
+open Alcotest
 module Deflate = Fastws_async__.Permessage_deflate
 
-let params no_takeover =
-  if no_takeover then [ "server_no_context_takeover", None ] else []
+let no_limit = Int.max_value
+let hex s = String.filter s ~f:(Char.( <> ) ' ') |> fun s -> `Hex s
+
+let of_hex s =
+  let (`Hex s) = hex s in
+  String.init
+    (String.length s / 2)
+    ~f:(fun i ->
+      Char.of_int_exn (Int.of_string ("0x" ^ String.sub s ~pos:(2 * i) ~len:2)))
 ;;
 
-let round_trip ~no_takeover messages =
-  let compressor = Deflate.of_params `Server (params no_takeover) in
-  let decompressor = Deflate.of_params `Client (params no_takeover) in
-  Exn.protect
-    ~f:(fun () ->
-      List.iter messages ~f:(fun expected ->
-        let compressed = Deflate.compress_exn compressor expected in
-        let actual =
-          Deflate.decompress_exn decompressor ~max_size:Int.max_value compressed
-        in
-        Alcotest.(check string) "round trip" expected actual))
-    ~finally:(fun () ->
-      Deflate.close compressor;
-      Deflate.close decompressor)
+let create role params = Deflate.of_params role params |> Result.ok_or_failwith
+
+let decompress ?(max_size = no_limit) t s =
+  match Deflate.decompress t ~max_size s with
+  | Ok plain -> plain
+  | Error Too_big -> "<too big>"
+  | Error (Corrupt _) -> "<corrupt>"
 ;;
 
 let messages =
   [ ""
   ; "short message"
-  ; String.init 256 ~f:(fun i -> Char.of_int_exn (i land 0xff))
+  ; ""
+  ; ""
+  ; "short message"
+  ; String.init 256 ~f:Char.of_int_exn
   ; String.concat (List.init 32_768 ~f:(fun i -> Int.to_string (i % 100)))
+  ; String.init 200_000 ~f:(fun i -> Char.of_int_exn (i * i % 251))
+  ; "short message"
   ]
 ;;
 
-let bomb () =
-  let t = Deflate.of_params `Client [] in
-  let bomb = Deflate.compress_exn t (String.make 1_000_000 'a') in
-  Alcotest.(check bool) "it is small" true (String.length bomb < 2_000);
-  Alcotest.check_raises "and refused" (Failure "message too big") (fun () ->
-    ignore (Deflate.decompress_exn t ~max_size:999_999 bomb : string));
-  Deflate.close t
+(* Both directions, since each has parameters of its own. *)
+let round_trip params () =
+  let server = create `Server params
+  and client = create `Client params in
+  List.iter messages ~f:(fun m ->
+    check string "server to client" m (decompress client (Deflate.compress server m));
+    check string "client to server" m (decompress server (Deflate.compress client m)));
+  Deflate.close server;
+  Deflate.close client
 ;;
 
-let tests =
-  [ Alcotest.test_case "context takeover" `Quick (fun () ->
-      round_trip ~no_takeover:false messages)
-  ; Alcotest.test_case "no context takeover" `Quick (fun () ->
-      round_trip ~no_takeover:true messages)
-  ; Alcotest.test_case "a zip bomb" `Quick bomb
+let round_trips =
+  let v = Some "9" in
+  [ "context takeover", []
+  ; "no server takeover", [ "server_no_context_takeover", None ]
+  ; "no client takeover", [ "client_no_context_takeover", None ]
+  ; "small windows", [ "server_max_window_bits", v; "client_max_window_bits", v ]
+  ; ( "small windows, no takeover"
+    , [ "server_max_window_bits", v
+      ; "client_max_window_bits", v
+      ; "server_no_context_takeover", None
+      ; "client_no_context_takeover", None
+      ] )
   ]
+  |> List.map ~f:(fun (name, params) -> test_case name `Quick (round_trip params))
 ;;
 
-let () = Alcotest.run "permessage-deflate" [ "round trip", tests ]
+(* RFC 7692, section 7.2.3: bytes this library never produces all come from
+   another implementation. *)
+let rfc_examples () =
+  let t = create `Client [] in
+  let hello name bytes = check string name "Hello" (decompress t (of_hex bytes)) in
+  hello "one block" "f248cdc9c90700";
+  hello "sharing the window" "f200110000";
+  hello "a stored block" "000500faff48656c6c6f00";
+  hello "a final block" "f348cdc9c9070000";
+  hello "after the final block" "f248cdc9c90700";
+  hello "two blocks" "f248050000 00ffff cac9c90700";
+  check string "an empty message" "" (decompress t (of_hex "00"))
+;;
+
+let limits () =
+  let t = create `Client [] in
+  let bomb = Deflate.compress t (String.make 1_000_000 'a') in
+  check bool "a thousandfold" true (String.length bomb < 2_000);
+  let bounded max_size = decompress ~max_size (create `Client []) bomb |> String.length in
+  check int "at the limit" 1_000_000 (bounded 1_000_000);
+  check
+    string
+    "over it"
+    "<too big>"
+    (decompress ~max_size:999_999 (create `Client []) bomb);
+  check
+    string
+    "not deflate"
+    "<corrupt>"
+    (decompress (create `Client []) "\xff\xff\xff\xff")
+;;
+
+let params = list (pair string (option string))
+
+let negotiation () =
+  let name = Deflate.extension_name in
+  let accepts what offers expected =
+    check (option params) what expected (Deflate.accept offers)
+  in
+  accepts "nothing offered" [] None;
+  accepts "something else" [ "x-webkit-deflate-frame", [] ] None;
+  accepts "the plain offer" [ name, [] ] (Some []);
+  accepts "an unknown parameter" [ name, [ "x", None ] ] None;
+  accepts
+    "a parameter twice"
+    [ name, [ "server_no_context_takeover", None; "server_no_context_takeover", None ] ]
+    None;
+  accepts "a window out of range" [ name, [ "server_max_window_bits", Some "16" ] ] None;
+  accepts "a window zlib cannot do" [ name, [ "server_max_window_bits", Some "8" ] ] None;
+  accepts
+    "the first that can be met"
+    [ name, [ "server_max_window_bits", Some "8" ]; name, [] ]
+    (Some []);
+  let refused what p =
+    check bool what true (Result.is_error (Deflate.of_params `Client p))
+  in
+  refused "an unknown answer" [ "x", None ];
+  refused "an answer out of range" [ "server_max_window_bits", Some "99" ];
+  refused
+    "an answer twice"
+    [ "server_max_window_bits", Some "9"; "server_max_window_bits", Some "9" ]
+;;
+
+let () =
+  run
+    "permessage-deflate"
+    [ "round trip", round_trips
+    ; ( "RFC 7692"
+      , [ test_case "examples" `Quick rfc_examples
+        ; test_case "limits" `Quick limits
+        ; test_case "negotiation" `Quick negotiation
+        ] )
+    ]
+;;
