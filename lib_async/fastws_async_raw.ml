@@ -262,7 +262,7 @@ let handle_chunk decoder w =
         return `Continue)
 ;;
 
-let mk_r2 src decoder r w =
+let mk_r2 src decoder r ~socket_writer w =
   (* [handle_chunk] does not raise, but the read itself does when the
      socket fails (a reset, an aborted connection), where a hang-up is a
      plain end of file. Either ends the connection: the frame pipe closes
@@ -273,16 +273,19 @@ let mk_r2 src decoder r w =
   let read () =
     Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk |> Deferred.ignore_m
   in
-  Monitor.protect
-    ~finally:(fun () -> Async_uri.Chunk_reader.close r)
-    (fun () ->
-       Monitor.try_with ~rest:`Log read
-       >>| function
-       | Ok () -> ()
-       | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn))
+  (* The reader is closed behind the writer, never before it. They may share the
+     socket, and a peer that ended its side right behind its Close frame may still
+     read ours: closing the socket would lose what is left to write. They may also
+     not share it, and then nothing else ends a read from a silent peer. *)
+  (Writer.close_finished socket_writer
+   >>> fun () -> don't_wait_for (Async_uri.Chunk_reader.close r));
+  Monitor.try_with ~rest:`Log read
+  >>| function
+  | Ok () -> ()
+  | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn)
 ;;
 
-(* How long what is still queued when the user closes has to go out. A peer that
+(* How long what is still queued when [w] is closed has to go out. A peer that
    does not read must not keep the connection. *)
 let drain_timeout = Time_ns.Span.of_int_sec 5
 
@@ -340,7 +343,7 @@ let of_initialized ?monitor ?deflate ~max_message_size role src r w =
     | `Client -> true
     | `Server -> false
   in
-  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src decoder r)
+  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src decoder r ~socket_writer:w)
   , Pipe.create_writer (mk_w2 ?monitor ~mask src w) )
 ;;
 

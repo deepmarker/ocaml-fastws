@@ -598,6 +598,33 @@ let unread_messages_survive ending () =
   >>= fun () -> Tcp.Server.close server
 ;;
 
+(* The peer sends a message and its Close frame, ends its side, and reads on.
+   The user is slow to take the message. *)
+let peer_half_closes () =
+  let fin = Ivar.create () in
+  raw_server (fun w answer ->
+    Writer.write w (answer ^ "\x81\x01m\x88\x00");
+    Writer.flushed w
+    >>> fun () ->
+    Core_unix.shutdown (Fd.file_descr_exn (Writer.fd w)) ~mode:SHUTDOWN_SEND;
+    Ivar.fill_exn fin ())
+  >>= fun (server, ended) ->
+  connect server
+  >>| ok_exn
+  >>= fun conn ->
+  within "the end of the peer's side" (Ivar.read fin)
+  >>= fun () ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>= fun () ->
+  within "the message" (Pipe.read (Fastws_async.r conn))
+  >>= fun got ->
+  check bool "the message" true (Poly.equal got (`Ok "m"));
+  within "the end of the socket" ended
+  >>= fun bytes ->
+  check (pair int bool) "no message, one Close" (0, true) (count_frames bytes);
+  Tcp.Server.close server
+;;
+
 let conversion_failure () =
   raw_server (fun w answer -> Writer.write w (answer ^ "\x81\x01m"))
   >>= fun (server, ended) ->
@@ -765,6 +792,30 @@ let verdict_is_kept () =
   Tcp.Server.close server
 ;;
 
+(* Over two pipes, as with [Async_uri.listen_ssl], the end of the writer does not
+   end the reader. A peer that keeps its side open kept ours, for ever. *)
+let separate_reader () =
+  Unix.pipe (Info.of_string "from the peer")
+  >>= fun (`Reader from_peer, `Writer peer_out) ->
+  Unix.pipe (Info.of_string "to the peer")
+  >>= fun (`Reader peer_in, `Writer to_peer) ->
+  let r = Reader.create from_peer in
+  let conn =
+    Fastws_async.of_initialized
+      (Async_uri.Chunk_reader.of_reader r)
+      (Writer.create to_peer)
+      Httpun.Headers.empty
+      payload
+      text
+  in
+  let peer_out = Writer.create peer_out in
+  Writer.write peer_out "\x88\x80\x00\x00\x00\x00";
+  within "the end of r" (Pipe.closed (Fastws_async.r conn))
+  >>= fun () ->
+  within "the end of the reader" (Reader.close_finished r)
+  >>= fun () -> Writer.close peer_out >>= fun () -> Fd.close peer_in
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -784,6 +835,7 @@ let () =
            ; test_case "a verdict is kept" `Quick verdict_is_kept
            ; test_case "a Close the user writes" `Quick user_writes_a_close
            ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer
+           ; test_case "a reader apart from the writer" `Quick separate_reader
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
@@ -814,6 +866,7 @@ let () =
                "unread messages, then a hang-up"
                `Quick
                (unread_messages_survive `Eof)
+           ; test_case "a Close, then the end of the peer's side" `Quick peer_half_closes
            ; test_case "our own close is not reported" `Quick own_close_is_not_reported
            ; test_case "on_close raises" `Quick on_close_failure
            ; test_case "a message the user cannot read" `Quick conversion_failure
