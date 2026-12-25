@@ -55,6 +55,13 @@ Fixed:
 - What a peer sends is escaped in logs. Of a handshake, the values of the
   client's headers and the cookies of the answer are not logged.
 
+Faster:
+
+- Messages written together are sent together, up to 32 at a time, instead of
+  with a system call each.
+- A server sends a payload without copying it into a frame first, which for
+  large messages cost mostly garbage collection. Masking takes 32 bytes a step.
+
 Added:
 
 - `autobahn/run.sh` runs the Autobahn test suite, all 517 cases, against the
@@ -64,8 +71,8 @@ Added:
   `Server.serve ?max_connections`.
 - `?max_message_size` on every connection, `?timeout` on `connect` and
   `with_connection`, and `close`.
-- `Fastws.Utf8`, an incremental validator, `Fastws.Mask` and
-  `Fastws.Frame.to_bytes`. `uutf` and `faraday-async` are no longer needed.
+- `Fastws.Utf8`, an incremental validator, `Fastws.Mask`,
+  `Fastws.Header.to_bytes` and `Fastws.Frame.to_bytes`. `uutf` and `faraday-async` are no longer needed.
 
 Earlier in this release:
 
