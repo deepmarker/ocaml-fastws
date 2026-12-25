@@ -7,7 +7,11 @@ Behaviour to watch when upgrading:
   a subprotocol or an extension that was not offered.
 - A message over 100 MiB fails the connection, counting all its fragments and
   once decompressed. Only the length of a single frame used to be limited.
+- `connect_or_result ?timeout` bounds the handshake too, not only the TCP and TLS
+  connection.
 - `Server.accept` and `Server.serve` require one `Host` header.
+- **Breaking:** `Fastws_async.Raw.connect` also returns the compression agreed on,
+  and its `?timeout` is a `Time_ns.Span.t`.
 
 Fixed:
 
@@ -15,6 +19,8 @@ Fixed:
   same in every process. They come from the system's (`getentropy`).
 - A handshake answer that arrived in two pieces was never read, and kept a
   processor busy for ever.
+- A connection attempt that timed out on an unanswered handshake kept its
+  socket. One that succeeded late kept its connection.
 - A refused handshake could raise past the caller.
 - A few hundred kilobytes of compressed data could fill the memory, even on a
   connection where compression was not negotiated.
@@ -23,6 +29,10 @@ Fixed:
   the RFC wants broke the next one.
 - What a peer sends is escaped in logs. Of a handshake, the values of the
   client's headers and the cookies of the answer are not logged.
+
+Added:
+
+- `?timeout` on `connect` and `with_connection`, and `close`.
 
 Earlier in this release:
 

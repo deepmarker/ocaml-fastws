@@ -415,6 +415,12 @@ type ('r, 'w) t =
 [@@deriving fields]
 
 let of_pipes ?transport r w = { r; w; transport }
+
+let close t =
+  Pipe.close t.w;
+  Pipe.close_read t.r
+;;
+
 let default_log = Logs.Src.create "fastws.async"
 
 let dec_of_exts role exts =
@@ -458,6 +464,7 @@ let after_init
 let connect
       ?(src = default_log)
       ?transport
+      ?timeout
       ?on_pong
       ?on_close
       ?extra_headers
@@ -472,7 +479,7 @@ let connect
       of_frame
       to_frame
   =
-  connect ?extra_headers ?extensions ?protocols ?monitor src url r w
+  connect ?timeout ?extra_headers ?extensions ?protocols ?monitor src url r w
   >>|? fun (dec, r2, w2) ->
   after_init
     ?transport
@@ -716,6 +723,7 @@ end
 
 let with_connection
       ?src
+      ?timeout
       ?on_pong
       ?on_close
       ?extra_headers
@@ -732,6 +740,7 @@ let with_connection
       f
   =
   connect
+    ?timeout
     ?on_pong
     ?on_close
     ?extra_headers
@@ -761,6 +770,7 @@ let with_connection
 
 let with_connection'
       ?src
+      ?timeout
       ?on_pong
       ?on_close
       ?extra_headers
@@ -778,6 +788,7 @@ let with_connection'
   =
   Fastws_async_raw.to_or_error
     (with_connection
+       ?timeout
        ?on_pong
        ?on_close
        ?extra_headers
@@ -818,6 +829,7 @@ let connect_or_result
   Monitor.try_with ~extract_exn:true (fun () ->
     connect
       ~transport:{ socket = s; tls }
+      ?timeout
       ?on_pong
       ?on_close
       ?extra_headers
@@ -854,44 +866,37 @@ let connect_or_error
       to_frame
       url
   =
-  let f () =
+  let attempt =
     Monitor.try_with ~extract_exn:true (fun () ->
-      Async_uri.Chunked.connect ?timeout url
-      >>= fun { s; tls; r; w } ->
-      Monitor.try_with ~extract_exn:true (fun () ->
-        connect
-          ~transport:{ socket = s; tls }
-          ?on_pong
-          ?on_close
-          ?extra_headers
-          ?extensions
-          ?protocols
-          ?monitor
-          ?hb
-          ?max_idle
-          ?src
-          url
-          r
-          w
-          of_frame
-          to_frame)
-      >>= function
-      | Error exn ->
-        (* On writing error, close both, because the connection is likely dead. *)
-        Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
-        >>= fun () -> raise exn
-      | Ok x -> to_or_error (return x))
-    >>= function
-    | Error exn -> return (Or_error.of_exn exn)
-    | Ok result -> return result
+      connect_or_result
+        ?src
+        ?timeout
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        of_frame
+        to_frame
+        url)
+    >>| function
+    | Error exn -> Or_error.of_exn exn
+    | Ok result -> Result.map_error result ~f:to_error
   in
   match timeout with
-  | None -> f ()
+  | None -> attempt
   | Some timeout ->
-    Clock_ns.with_timeout timeout (f ())
+    Clock_ns.with_timeout timeout attempt
     >>| (function
-     | `Timeout -> Or_error.error_string "timeout"
-     | `Result x -> x)
+     | `Result result -> result
+     | `Timeout ->
+       (* Each step has its own deadline, so that this one can pass while the
+          attempt still succeeds: nobody is there to close that connection. *)
+       upon attempt (Result.iter ~f:close);
+       Or_error.error_string "timeout")
 ;;
 
 module Raw = Fastws_async_raw

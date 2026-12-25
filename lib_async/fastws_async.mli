@@ -35,6 +35,9 @@ val transport : (_, _) t -> transport option
     socket to speak of. *)
 val of_pipes : ?transport:transport -> 'r Pipe.Reader.t -> 'w Pipe.Writer.t -> ('r, 'w) t
 
+(** [close t] closes both pipes. *)
+val close : (_, _) t -> unit
+
 (** [max_idle] declares the connection dead when the peer's application has
     sent nothing -- no data, no application-level reply -- for that long,
     closing both pipes so the caller sees an ordinary disconnect and
@@ -71,9 +74,21 @@ val of_initialized
   -> ('b -> Frame.t)
   -> ('a, 'b) t
 
+(** {1 Client}
+
+    [timeout] is how long the server has to answer: the handshake here, and for
+    {!connect_or_result} and {!connect_or_error}, which open the socket, the
+    TCP and TLS connections as well. Without it a server that accepts the
+    connection and says nothing is waited for indefinitely.
+
+    [extensions] is what to offer, permessage-deflate by default. A server that
+    accepts something else, or a subprotocol that is not in [protocols], is
+    refused. *)
+
 val connect
   :  ?src:Logs.src
   -> ?transport:transport
+  -> ?timeout:Time_ns.Span.t
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -89,8 +104,11 @@ val connect
   -> ('w -> Frame.t)
   -> (('r, 'w) t, Fastws_async_raw.err) Deferred.Result.t
 
+(** As {!connect}, for the time of a function: the connection is closed when it
+    returns or raises. *)
 val with_connection
   :  ?src:Logs.src
+  -> ?timeout:Time_ns.Span.t
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -109,6 +127,7 @@ val with_connection
 
 val with_connection'
   :  ?src:Logs.src
+  -> ?timeout:Time_ns.Span.t
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
   -> ?extra_headers:Headers.t
@@ -130,7 +149,7 @@ val to_frame_s : string -> Frame.t
 
 (** As {!connect_or_error}, but the failure stays a value the caller can read:
     a worker that paces its dials per IP reads a venue's 429 or 418 from it.
-    [timeout] bounds the TCP and TLS connect, as in {!connect_or_error}. *)
+    [timeout] bounds the TCP and TLS connect, and then the handshake. *)
 val connect_or_result
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t
@@ -147,6 +166,8 @@ val connect_or_result
   -> Uri.t
   -> (('r, 'w) t, Fastws_async_raw.err) Deferred.Result.t
 
+(** Open a socket to the host of the URL, with TLS if its scheme says so, and
+    {!connect} over it. [timeout] bounds the whole. *)
 val connect_or_error
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t

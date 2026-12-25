@@ -386,7 +386,7 @@ let split_answer () =
   within "the message" (Pipe.read (Fastws_async.r conn))
   >>= fun got ->
   check bool "the first message is not lost" true (Poly.equal got (`Ok "hi"));
-  Pipe.close (Fastws_async.w conn);
+  Fastws_async.close conn;
   Tcp.Server.close server
 ;;
 
@@ -396,7 +396,9 @@ let bad_answers () =
   let timeout = Time_ns.Span.of_int_ms 200 in
   Deferred.List.iter
     ~how:`Parallel
-    [ ("junk", fun _ -> "junk\r\n\r\n")
+    [ ("nothing", fun _ -> "")
+    ; ("half of it", fun a -> String.prefix a 40)
+    ; ("junk", fun _ -> "junk\r\n\r\n")
     ; ("a refusal", fun _ -> "HTTP/1.1 403 Forbidden\r\n\r\njunk")
     ; ("a status out of range", fun _ -> "HTTP/1.1 9999 X\r\n\r\n")
     ; ( "a status in hexadecimal"
