@@ -32,6 +32,7 @@ Fixed:
   port. An empty element in a header's list was an error.
 - A few hundred kilobytes of compressed data could fill the memory, even on a
   connection where compression was not negotiated.
+- A peer sending pings and not reading the pongs could fill the memory.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.

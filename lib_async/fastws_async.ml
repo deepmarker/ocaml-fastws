@@ -21,13 +21,22 @@ module State = struct
     ; on_pong : Time_ns.t option -> unit
     ; on_close : Close_frame.t -> unit
     ; mutable dec : Permessage_deflate.t option
+    ; mutable late_pong : Frame.t option
+      (** The answer to the last ping, held back while {!Pipe.pushback} says
+          that the peer is not reading. *)
     ; mutable last_recv : Time_ns.t
       (** When a frame was last read from the peer, of any kind -- a pong, a
             close, a data frame. What {!liveness} watches. *)
     }
 
   let create ?dec ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
-    { on_pong; on_close; conn_state = Open; dec; last_recv = Time_ns.now () }
+    { on_pong
+    ; on_close
+    ; conn_state = Open
+    ; dec
+    ; late_pong = None
+    ; last_recv = Time_ns.now ()
+    }
   ;;
 
   let close t =
@@ -36,10 +45,30 @@ module State = struct
   ;;
 end
 
-let r3_of_r2 src (st : State.t) ({ Frame.header; payload } as frame) =
+(* A peer that sends pings and does not read the pongs must not fill the
+   memory: past this many frames waiting to be written, only the last ping is
+   answered, as RFC 6455 (section 5.5.3) allows. *)
+let max_queued_for_pong = 64
+
+let pong (st : State.t) w2 payload =
+  let frame = Frame.String.pong payload in
+  match st.late_pong with
+  | Some _ -> st.late_pong <- Some frame
+  | None when Pipe.length w2 < max_queued_for_pong ->
+    Pipe.write_without_pushback_if_open w2 frame
+  | None ->
+    st.late_pong <- Some frame;
+    Pipe.pushback w2
+    >>> fun () ->
+    Option.iter st.late_pong ~f:(Pipe.write_without_pushback_if_open w2);
+    st.late_pong <- None
+;;
+
+let r3_of_r2 src (st : State.t) w2 ({ Frame.header; payload } as frame) =
   match header.opcode with
   | Ping ->
-    Ok (Some { frame with header = { header with opcode = Pong; mask = None } }, None)
+    pong st w2 payload;
+    Ok None
   | Close ->
     (match Close_frame.of_payload payload with
      | Error Close_frame.Invalid_utf8_reason ->
@@ -65,7 +94,7 @@ let r3_of_r2 src (st : State.t) ({ Frame.header; payload } as frame) =
      | 0 ->
        st.on_pong None;
        Logs.debug ~src (fun m -> m "<- PONG");
-       Ok (None, None)
+       Ok None
      | _ ->
        if String.length payload = 8
        then (
@@ -80,8 +109,8 @@ let r3_of_r2 src (st : State.t) ({ Frame.header; payload } as frame) =
          st.on_pong None;
          Logs.debug ~src (fun m -> m "<- PONG %s" payload));
        ();
-       Ok (None, None))
-  | Text | Binary -> Ok (None, Some frame)
+       Ok None)
+  | Text | Binary -> Ok (Some frame)
   | Continuation -> assert false
   | Ctrl _ | Nonctrl _ ->
     Error (Some (Status.UnsupportedExtension, "unsupported extension"))
@@ -177,15 +206,14 @@ let on_incoming src st of_frame w2 ret = function
     raise (Closing (Frame.String.closef ~status "%s" reason))
   | Ok fr ->
     Logs.debug ~src (fun m -> m "<- %a" Frame.pp fr);
-    (match r3_of_r2 src st fr with
+    (match r3_of_r2 src st w2 fr with
      | Error None ->
        (* got a close frame *)
        decr_conn_state st;
        raise (Closing fr)
      | Error (Some (status, msg)) ->
        raise (Closing (Frame.String.closef ~status "%s" msg))
-     | Ok (for_w2, for_r3) ->
-       Option.iter for_w2 ~f:(Pipe.write_without_pushback_if_open w2);
+     | Ok for_r3 ->
        Option.iter for_r3 ~f:(fun fr ->
          (* Only a frame that reaches the application counts as liveness: see
             {!liveness}. *)
