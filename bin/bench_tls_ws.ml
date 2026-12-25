@@ -14,7 +14,10 @@ open Async
 let msg = String.make 120 'x'
 
 let stream_to w ~burst ~lifetime =
-  let stop = Option.map lifetime ~f:(fun ms -> Time_float.add (Time_float.now ()) (Time_float.Span.of_ms ms)) in
+  let stop =
+    Option.map lifetime ~f:(fun ms ->
+      Time_float.add (Time_float.now ()) (Time_float.Span.of_ms ms))
+  in
   let expired () = Option.exists stop ~f:(fun t -> Time_float.(now () > t)) in
   let rec tick () =
     match Pipe.is_closed w, expired () with
@@ -59,7 +62,10 @@ type snapshot =
   }
 
 let read_syscalls () =
-  let line = In_channel.read_lines "/proc/self/io" |> List.find_exn ~f:(String.is_prefix ~prefix:"syscr:") in
+  let line =
+    In_channel.read_lines "/proc/self/io"
+    |> List.find_exn ~f:(String.is_prefix ~prefix:"syscr:")
+  in
   Int.of_string (String.strip (String.chop_prefix_exn line ~prefix:"syscr:"))
 ;;
 
@@ -147,7 +153,10 @@ let open_fds () = Array.length (Stdlib.Sys.readdir "/proc/self/fd")
 
 let churn ~server_closes ~mode ~ca_file ~port ~rounds =
   let url = Uri.make ~scheme:"wss" ~host:"localhost" ~port () in
-  let run n = Deferred.List.init ~how:`Sequential n ~f:(fun _ -> churn_once ~server_closes ~mode ~ca_file url) in
+  let run n =
+    Deferred.List.init ~how:`Sequential n ~f:(fun _ ->
+      churn_once ~server_closes ~mode ~ca_file url)
+  in
   let settle () = after (Time_float.Span.of_sec 1.) >>| fun () -> Gc.full_major () in
   run 50
   >>= fun _ ->
@@ -175,7 +184,8 @@ let churn ~server_closes ~mode ~ca_file ~port ~rounds =
 let client ~mode ~ca_file ~port ~conns ~secs ~warm =
   let url = Uri.make ~scheme:"wss" ~host:"localhost" ~port () in
   let msgs = ref 0 in
-  Deferred.List.init ~how:`Sequential conns ~f:(fun _ -> open_one ~mode ~ca_file ~msgs url)
+  Deferred.List.init ~how:`Sequential conns ~f:(fun _ ->
+    open_one ~mode ~ca_file ~msgs url)
   >>= fun _ ->
   after (Time_float.Span.of_sec warm)
   >>= fun () ->
@@ -186,8 +196,8 @@ let client ~mode ~ca_file ~port ~conns ~secs ~warm =
   let n = float (b.msgs - a.msgs) in
   let per x y = float (x - y) /. n in
   printf
-    "%-6s conns=%d  msg/s=%.0f  cpu=%.1f%%  us/msg=%.1f  cycles/msg=%.3f  jobs/cycle=%.1f  \
-     reads/msg=%.3f  live_words %+d  rss %+d kB\n"
+    "%-6s conns=%d  msg/s=%.0f  cpu=%.1f%%  us/msg=%.1f  cycles/msg=%.3f  \
+     jobs/cycle=%.1f  reads/msg=%.3f  live_words %+d  rss %+d kB\n"
     (match mode with
      | `Pipe -> "pipe"
      | `Strings -> "strings"
@@ -212,8 +222,11 @@ let () =
              ~summary:"stream frames"
              (let%map_open.Command dir = flag "-certs" (required string) ~doc:"DIR certs"
               and port = flag "-port" (required int) ~doc:"PORT listen"
-              and burst = flag "-burst" (optional_with_default 2 int) ~doc:"N frames per ms"
-              and lifetime = flag "-lifetime-ms" (optional float) ~doc:"MS hang up after" in
+              and burst =
+                flag "-burst" (optional_with_default 2 int) ~doc:"N frames per ms"
+              and lifetime =
+                flag "-lifetime-ms" (optional float) ~doc:"MS hang up after"
+              in
               fun () -> server ~dir ~port ~burst ~lifetime) )
        ; ( "churn"
          , Command.async
@@ -223,13 +236,17 @@ let () =
               and mode =
                 flag
                   "-mode"
-                  (required (Arg_type.of_alist_exn [ "pipe", `Pipe; "strings", `Strings; "direct", `Direct ]))
+                  (required
+                     (Arg_type.of_alist_exn
+                        [ "pipe", `Pipe; "strings", `Strings; "direct", `Direct ]))
                   ~doc:"pipe|strings|direct"
               and rounds = flag "-rounds" (optional_with_default 500 int) ~doc:"N"
               and server_closes =
                 flag "-server-closes" no_arg ~doc:" wait for the server to hang up"
               in
-              fun () -> churn ~server_closes ~mode ~ca_file ~port ~rounds >>| fun () -> shutdown 0) )
+              fun () ->
+                churn ~server_closes ~mode ~ca_file ~port ~rounds >>| fun () -> shutdown 0)
+         )
        ; ( "client"
          , Command.async
              ~summary:"measure"
@@ -238,13 +255,14 @@ let () =
               and mode =
                 flag
                   "-mode"
-                  (required (Arg_type.of_alist_exn [ "pipe", `Pipe; "strings", `Strings; "direct", `Direct ]))
+                  (required
+                     (Arg_type.of_alist_exn
+                        [ "pipe", `Pipe; "strings", `Strings; "direct", `Direct ]))
                   ~doc:"pipe|strings|direct"
               and conns = flag "-conns" (optional_with_default 8 int) ~doc:"N connections"
               and secs = flag "-secs" (optional_with_default 10. float) ~doc:"S measured"
               and warm = flag "-warm" (optional_with_default 2. float) ~doc:"S warm-up" in
               fun () ->
-                client ~mode ~ca_file ~port ~conns ~secs ~warm
-                >>| fun () -> shutdown 0) )
+                client ~mode ~ca_file ~port ~conns ~secs ~warm >>| fun () -> shutdown 0) )
        ])
 ;;

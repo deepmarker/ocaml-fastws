@@ -1,5 +1,4 @@
 open Core
-
 module Deflate = Fastws_async__.Permessage_deflate
 
 let params no_takeover =

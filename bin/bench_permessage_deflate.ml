@@ -1,5 +1,4 @@
 open Core
-
 module Deflate = Fastws_async__.Permessage_deflate
 
 let payload size =
@@ -10,9 +9,7 @@ let payload size =
 ;;
 
 let compressed_messages ~count ~size =
-  let compressor =
-    Deflate.of_params `Server [ "server_no_context_takeover", None ]
-  in
+  let compressor = Deflate.of_params `Server [ "server_no_context_takeover", None ] in
   Exn.protect
     ~f:(fun () ->
       let plain = payload size in
@@ -29,9 +26,7 @@ let allocated_words before after =
 
 let bench ~iterations ~size =
   let messages, expected = compressed_messages ~count:64 ~size in
-  let decompressor =
-    Deflate.of_params `Client [ "server_no_context_takeover", None ]
-  in
+  let decompressor = Deflate.of_params `Client [ "server_no_context_takeover", None ] in
   Exn.protect
     ~f:(fun () ->
       Gc.compact ();
@@ -56,7 +51,8 @@ let command =
      let%map_open iterations =
        flag "-iterations" (optional_with_default 100_000 int) ~doc:"N iterations"
      in
-     fun () -> List.iter [ 256; 1024; 4096; 16384 ] ~f:(fun size -> bench ~iterations ~size))
+     fun () ->
+       List.iter [ 256; 1024; 4096; 16384 ] ~f:(fun size -> bench ~iterations ~size))
 ;;
 
 let () = Command_unix.run command

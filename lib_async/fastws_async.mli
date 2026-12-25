@@ -14,7 +14,7 @@ open Fastws
 type transport =
   { socket : ([ `Active ], Socket.Address.Inet.t) Socket.t
   ; tls : Async_uri.Chunked.tls_info option
-        (** [None] for plain TCP, and for a TLS engine that does not report it. *)
+    (** [None] for plain TCP, and for a TLS engine that does not report it. *)
   }
 
 (** A WebSocket connection: the frames the peer sent, as ['r], and what to send,

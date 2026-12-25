@@ -72,13 +72,8 @@ let close_deflate_stream stream =
     Lo.debug (fun m -> m "Ignoring deflate cleanup error: %s" msg)
 ;;
 
-let reset_inflate t =
-  if should_reset_inflate t then inflate_reset t.inflate_stream
-;;
-
-let reset_deflate t =
-  if should_reset_deflate t then deflate_reset t.deflate_stream
-;;
+let reset_inflate t = if should_reset_inflate t then inflate_reset t.inflate_stream
+let reset_deflate t = if should_reset_deflate t then deflate_reset t.deflate_stream
 
 let close t =
   close_inflate_stream t.inflate_stream;
@@ -89,12 +84,7 @@ let ensure_output_capacity t =
   if t.output_pos = Bytes.length t.output_buffer
   then (
     let next = Bytes.create (2 * Bytes.length t.output_buffer) in
-    Bytes.blit
-      ~src:t.output_buffer
-      ~src_pos:0
-      ~dst:next
-      ~dst_pos:0
-      ~len:t.output_pos;
+    Bytes.blit ~src:t.output_buffer ~src_pos:0 ~dst:next ~dst_pos:0 ~len:t.output_pos;
     t.output_buffer <- next)
 ;;
 

@@ -393,7 +393,6 @@ type ('r, 'w) t =
 [@@deriving fields]
 
 let of_pipes ?transport r w = { r; w; transport }
-
 let default_log = Logs.Src.create "fastws.async"
 
 let dec_of_exts exts =
@@ -401,7 +400,20 @@ let dec_of_exts exts =
   Option.map ~f:(Permessage_deflate.of_params `Client) params
 ;;
 
-let after_init ?transport ?hb ?max_idle ?dec ?on_pong ?on_close ?monitor src r2 w2 of_frame to_frame =
+let after_init
+      ?transport
+      ?hb
+      ?max_idle
+      ?dec
+      ?on_pong
+      ?on_close
+      ?monitor
+      src
+      r2
+      w2
+      of_frame
+      to_frame
+  =
   let st = State.create ?dec ?on_pong ?on_close () in
   Option.iter hb ~f:(heartbeat src w2);
   Option.iter max_idle ~f:(fun span -> liveness src st span r2 w2);
@@ -824,7 +836,8 @@ let connect_or_result
       to_frame)
   >>= function
   | Error exn ->
-    Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ] >>= fun () -> raise exn
+    Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
+    >>= fun () -> raise exn
   | Ok x -> return x
 ;;
 
@@ -867,7 +880,8 @@ let connect_or_error
       >>= function
       | Error exn ->
         (* On writing error, close both, because the connection is likely dead. *)
-        Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ] >>= fun () -> raise exn
+        Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
+        >>= fun () -> raise exn
       | Ok x -> to_or_error (return x))
     >>= function
     | Error exn -> return (Or_error.of_exn exn)

@@ -16,9 +16,7 @@ let src = Logs.Src.create "fastws.async.wstest"
 module Log = (val Logs.src_log src : Logs.LOG)
 module Log_async = (val Logs_async.src_log src : Logs_async.LOG)
 
-let endpoint url path query =
-  Uri.with_query' (Uri.with_path url path) query
-;;
+let endpoint url path query = Uri.with_query' (Uri.with_path url path) query
 
 (* Every case is run on its own connection, and a case that fails does so by
    killing that connection -- which is the point of most of them. So errors are
@@ -40,13 +38,12 @@ let with_ws url f =
    closes. *)
 let get_case_count url =
   let count = ref None in
-  with_ws (endpoint url "getCaseCount" [])
-    (fun r _w ->
-       Pipe.iter r ~f:(fun (fr : Frame.t) ->
-         (match Int.of_string_opt (String.strip fr.payload) with
-          | Some n -> count := Some n
-          | None -> ());
-         Deferred.unit))
+  with_ws (endpoint url "getCaseCount" []) (fun r _w ->
+    Pipe.iter r ~f:(fun (fr : Frame.t) ->
+      (match Int.of_string_opt (String.strip fr.payload) with
+       | Some n -> count := Some n
+       | None -> ());
+      Deferred.unit))
   >>| fun res ->
   match res, !count with
   | _, Some n -> Ok n

@@ -77,8 +77,7 @@ let a_native_pong_is_not_liveness () =
       then return (`Finished ())
       else
         send (Fastws.Frame.String.pong "")
-        >>= fun () ->
-        Clock_ns.after (span_of_ms 100) >>| fun () -> `Repeat (n - 1))
+        >>= fun () -> Clock_ns.after (span_of_ms 100) >>| fun () -> `Repeat (n - 1))
     >>| fun () ->
     if not (Pipe.is_closed (Fastws_async.r conn))
     then failwith "pongs alone kept the connection alive")
@@ -100,8 +99,7 @@ let application_traffic_keeps_it_alive () =
       then return (`Finished ())
       else
         send (Fastws.Frame.String.text "{}")
-        >>= fun () ->
-        Clock_ns.after (span_of_ms 150) >>| fun () -> `Repeat (n - 1)))
+        >>= fun () -> Clock_ns.after (span_of_ms 150) >>| fun () -> `Repeat (n - 1)))
 ;;
 
 let () =

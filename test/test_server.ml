@@ -21,7 +21,8 @@ let echo_server ?protocol () =
     text
     (fun _addr request conn ->
        targets := request.target :: !targets;
-       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn) >>| fun () -> Ivar.fill_if_empty closed ())
+       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn)
+       >>| fun () -> Ivar.fill_if_empty closed ())
   >>| fun server -> server, targets, closed
 ;;
 
@@ -50,7 +51,9 @@ let transport_is_kept () =
    | None -> fail "a client connection keeps its socket"
    | Some { socket; tls } ->
      let peer = Socket.getpeername socket in
-     check int "the socket is the one connected to the server"
+     check
+       int
+       "the socket is the one connected to the server"
        (Tcp.Server.listening_on server)
        (Socket.Address.Inet.port peer);
      check bool "plain TCP has no TLS info" true (Option.is_none tls));
@@ -63,7 +66,9 @@ let transport_is_kept () =
   check bool "an accepted connection has none" false has_transport;
   let r, w = Pipe.create () in
   let w' = Pipe.create_writer (fun _ -> Deferred.unit) in
-  check bool "of_pipes without a transport"
+  check
+    bool
+    "of_pipes without a transport"
     true
     (Option.is_none (Fastws_async.transport (Fastws_async.of_pipes r w')));
   Pipe.close w;

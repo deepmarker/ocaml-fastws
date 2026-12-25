@@ -13,7 +13,8 @@ open Alcotest
 open Fastws
 
 let frame ?(final = true) ?(rsv = 0) opcode payload =
-  { Frame.header = { Header.opcode; rsv; final; length = String.length payload; mask = None }
+  { Frame.header =
+      { Header.opcode; rsv; final; length = String.length payload; mask = None }
   ; payload
   }
 ;;
@@ -83,7 +84,10 @@ let test_empty_control_mid_fragment () =
 let test_interleaved_message_is_an_error () =
   match feed [ frame ~final:false Binary "a"; frame ~final:false Binary "b" ] with
   | [ _; Error e ] ->
-    check bool "names the violation" true
+    check
+      bool
+      "names the violation"
+      true
       (String.is_substring (Error.to_string_hum e) ~substring:"interleaved")
   | [ _; Ok _ ] -> fail "interleaving should not be accepted"
   | _ -> fail "expected two results"
@@ -102,19 +106,25 @@ let test_unfinished_continuation_is_an_error () =
 let check_hdr ~deflate f = Fastws_async.For_testing.check_hdr ~deflate f
 
 let test_rsv1_needs_negotiation () =
-  check bool "rsv1 without deflate is a violation" false
+  check
+    bool
+    "rsv1 without deflate is a violation"
+    false
     (check_hdr ~deflate:false (frame ~rsv:4 Text "x"));
-  check bool "rsv1 with deflate is a compressed message" true
+  check
+    bool
+    "rsv1 with deflate is a compressed message"
+    true
     (check_hdr ~deflate:true (frame ~rsv:4 Text "x"));
-  check bool "and on binary too" true
-    (check_hdr ~deflate:true (frame ~rsv:4 Binary "x"))
+  check bool "and on binary too" true (check_hdr ~deflate:true (frame ~rsv:4 Binary "x"))
 ;;
 
 (* §7692 6.1: control frames are never compressed, so RSV1 on one is a
    violation even with the extension in play. *)
 let test_rsv1_never_on_control () =
   List.iter [ Opcode.Close; Ping; Pong ] ~f:(fun opcode ->
-    check bool
+    check
+      bool
       (Format.asprintf "rsv1 on %a is a violation" Opcode.pp opcode)
       false
       (check_hdr ~deflate:true (frame ~rsv:4 opcode "")))
@@ -122,18 +132,33 @@ let test_rsv1_never_on_control () =
 
 let test_rsv2_and_rsv3_are_always_violations () =
   List.iter [ 1; 2; 3; 5; 6; 7 ] ~f:(fun rsv ->
-    check bool (Printf.sprintf "rsv=%d without deflate" rsv) false
+    check
+      bool
+      (Printf.sprintf "rsv=%d without deflate" rsv)
+      false
       (check_hdr ~deflate:false (frame ~rsv Text "x"));
-    check bool (Printf.sprintf "rsv=%d with deflate" rsv) false
+    check
+      bool
+      (Printf.sprintf "rsv=%d with deflate" rsv)
+      false
       (check_hdr ~deflate:true (frame ~rsv Text "x")))
 ;;
 
 let test_plain_headers_pass () =
-  check bool "no reserved bits, no extension" true
+  check
+    bool
+    "no reserved bits, no extension"
+    true
     (check_hdr ~deflate:false (frame Text "x"));
-  check bool "no reserved bits, extension negotiated" true
+  check
+    bool
+    "no reserved bits, extension negotiated"
+    true
     (check_hdr ~deflate:true (frame Text "x"));
-  check bool "reserved opcodes are a violation" false
+  check
+    bool
+    "reserved opcodes are a violation"
+    false
     (check_hdr ~deflate:false (frame (Opcode.Nonctrl 5) "x"))
 ;;
 
@@ -142,20 +167,29 @@ let () =
     "fastws reassembly"
     [ ( "fragments"
       , [ test_case "a fragmented message reassembles" `Quick test_plain_fragmentation
-        ; test_case "a close with a reason passes through" `Quick
+        ; test_case
+            "a close with a reason passes through"
+            `Quick
             test_close_with_reason_mid_fragment
-        ; test_case "so does a ping with a body" `Quick test_ping_with_payload_mid_fragment
+        ; test_case
+            "so does a ping with a body"
+            `Quick
+            test_ping_with_payload_mid_fragment
         ; test_case "and an empty control frame" `Quick test_empty_control_mid_fragment
         ] )
     ; ( "violations"
       , [ test_case "interleaving is reported" `Quick test_interleaved_message_is_an_error
-        ; test_case "an unfinished continuation is reported" `Quick
+        ; test_case
+            "an unfinished continuation is reported"
+            `Quick
             test_unfinished_continuation_is_an_error
         ] )
     ; ( "reserved bits"
       , [ test_case "rsv1 requires permessage-deflate" `Quick test_rsv1_needs_negotiation
         ; test_case "rsv1 never rides a control frame" `Quick test_rsv1_never_on_control
-        ; test_case "rsv2 and rsv3 are always violations" `Quick
+        ; test_case
+            "rsv2 and rsv3 are always violations"
+            `Quick
             test_rsv2_and_rsv3_are_always_violations
         ; test_case "ordinary headers pass" `Quick test_plain_headers_pass
         ] )
