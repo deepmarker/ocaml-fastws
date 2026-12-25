@@ -69,8 +69,8 @@ val close : (_, _) t -> unit
     the peer, before the pipes are closed. It is not called for an end of file
     or a locally initiated close.
 
-    [monitor] gets the exceptions raised while receiving, by the functions given
-    here or by the socket.
+    [monitor] gets the exceptions of the functions given here, which end the
+    connection, and those of the socket.
 
     [hb] sends a ping that often.
 

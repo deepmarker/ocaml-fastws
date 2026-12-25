@@ -671,6 +671,26 @@ let handler_says_goodbye () =
   within "the Close" (Ivar.read closed) >>= fun _ -> Tcp.Server.close server
 ;;
 
+let sending_failure () =
+  echo_server ()
+  >>= fun (server, _, closed) ->
+  let monitor = Monitor.create () in
+  let error = Monitor.detach_and_get_next_error monitor in
+  let to_frame m = if String.equal m "bad" then failwith "no" else text m in
+  Async_uri.Chunked.connect (url server "/")
+  >>= fun { r; w; _ } ->
+  Fastws_async.connect ~monitor (url server "/") r w payload to_frame
+  |> Fastws_async.Raw.to_or_error
+  >>| ok_exn
+  >>= fun conn ->
+  Pipe.write_without_pushback (Fastws_async.w conn) "bad";
+  within "the monitor" error
+  >>= fun (_ : exn) ->
+  within "the end" (Pipe.closed (Fastws_async.r conn))
+  >>= fun () ->
+  within "the other side's end" (Ivar.read closed) >>= fun () -> Tcp.Server.close server
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -720,6 +740,7 @@ let () =
            ; test_case "our own close is not reported" `Quick own_close_is_not_reported
            ; test_case "on_close raises" `Quick on_close_failure
            ; test_case "a message the user cannot read" `Quick conversion_failure
+           ; test_case "a message that makes no frame" `Quick sending_failure
            ] )
        ]);
   never_returns (Scheduler.go ())

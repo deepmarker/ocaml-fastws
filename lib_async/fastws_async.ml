@@ -188,16 +188,19 @@ let on_frame t messages (frame : Frame.t) =
     raise_s [%message "BUG: the decoder let through" (opcode : Opcode.t)]
 ;;
 
-(* [of_frame], [on_pong] and [on_close] are the user's. When one raises, the
-   connection ends, and there is nobody to give the exception to but the
-   monitor. *)
+(* The functions given are the user's. When one raises, the connection ends, and
+   there is nobody to give the exception to but the monitor. *)
+let report src monitor what exn =
+  Logs.err ~src (fun m -> m "%s, closing: %a" what Exn.pp exn);
+  Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn)
+;;
+
 let on_incoming t messages = function
   | Ok frame ->
     (match on_frame t messages frame with
      | outcome -> outcome
      | exception exn ->
-       Logs.err ~src:t.src (fun m -> m "cannot take a frame, closing: %a" Exn.pp exn);
-       Option.iter t.monitor ~f:(fun m -> Monitor.send_exn m exn);
+       report t.src t.monitor "cannot take a frame" exn;
        End (Frame.String.close ~status:(UnsupportedDataType, None) ()))
   | Error { Decoder.status; reason } ->
     Logs.err ~src:t.src (fun m -> m "closing on a protocol violation: %s" reason);
@@ -320,14 +323,14 @@ let after_init
   let r, to_user = Pipe.create () in
   let from_user, w = Pipe.create () in
   let reading = read_loop { src; monitor; st; of_frame; w2; to_user } ~incoming ~w in
-  let finally () =
-    Pipe.close w2;
-    Pipe.close_read from_user;
-    (* [reading] uses it too. *)
-    upon reading (fun () -> Option.iter deflate ~f:Permessage_deflate.close);
-    Deferred.unit
-  in
-  don't_wait_for (Monitor.protect (write_loop to_frame ?deflate ~from_user ~w2) ~finally);
+  let writing = write_loop to_frame ?deflate ~from_user ~w2 in
+  (Monitor.try_with ~extract_exn:true writing
+   >>> fun result ->
+   Result.iter_error result ~f:(report src monitor "cannot send a message");
+   Pipe.close w2;
+   Pipe.close_read from_user;
+   (* [reading] uses it too. *)
+   upon reading (fun () -> Option.iter deflate ~f:Permessage_deflate.close));
   upon reading (fun () ->
     Pipe.close to_user;
     Pipe.close w2);
