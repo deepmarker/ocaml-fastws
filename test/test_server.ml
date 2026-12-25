@@ -301,6 +301,39 @@ let within ?(sec = 3) what d =
   | `Timeout -> failf "%s: not in time" what
 ;;
 
+let status server request =
+  raw_exchange server request
+  >>| function
+  | [] -> "no answer"
+  | status :: _ -> status
+;;
+
+let bad_heads () =
+  echo_server ~protocol:List.hd ()
+  >>= fun (server, _, _) ->
+  let refused what request =
+    status server request >>| check string what "HTTP/1.1 400 Bad Request"
+  in
+  let with_ extra = upgrade ~extra () in
+  Deferred.List.iter
+    ~how:`Sequential
+    [ "two hosts", with_ "Host: other\r\n"
+    ; "two keys", with_ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    ; "a bare CR, to be repeated", with_ "Sec-WebSocket-Protocol: a\rX-Injected: 1\r\n"
+    ; "a space before the colon", with_ "X : 1\r\n"
+    ; "a folded line", with_ "X: 1\r\n 2\r\n"
+    ; "no target", String.substr_replace_first (upgrade ()) ~pattern:"/chat" ~with_:""
+    ; "too large", with_ (sprintf "X: %s\r\n" (String.make 17_000 'x'))
+    ; ( "no host"
+      , String.substr_replace_all
+          (upgrade ())
+          ~pattern:"Host: server.example.com\r\n"
+          ~with_:"" )
+    ]
+    ~f:(fun (what, request) -> refused what request)
+  >>= fun () -> Tcp.Server.close server
+;;
+
 (* A server whose every byte the test chooses. [answer] gets the 101 this client
    expects; the deferred is what the client sent after its request, up to its
    end of file. *)
@@ -400,6 +433,7 @@ let () =
            ; test_case "refusals" `Quick refusals
            ; test_case "pong is unmasked" `Quick pong_is_unmasked
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
+           ; test_case "bad heads" `Quick bad_heads
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer

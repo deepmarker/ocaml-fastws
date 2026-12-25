@@ -177,7 +177,7 @@ module Server : sig
   (** Read the client's upgrade request from [r], check it, and answer on [w]:
       101 and the connection on success; 426 (with the supported version) for
       a [Sec-WebSocket-Version] other than 13; 400 for anything else that is
-      not an upgrade request. The request head is bounded (16 KiB, 100 lines).
+      not an upgrade request. The request head is bounded (16 KiB).
 
       [protocol] picks one of the subprotocols the client offered, in the
       order offered; by default none is. [extra_headers] go on the 101. The

@@ -538,105 +538,88 @@ module Server = struct
      upgrade request is a few hundred bytes, and a peer that sends more is not
      a WebSocket client. *)
   let max_head_bytes = 16 * 1024
-  let max_head_lines = 100
 
-  let read_head r =
-    let rec loop acc ~bytes ~lines =
-      Reader.read_line r
-      >>= function
-      | `Eof -> return (Error "connection closed before the request was complete")
-      | `Ok "" -> return (Ok (List.rev acc))
-      | `Ok line ->
-        let bytes = bytes + String.length line in
-        if bytes > max_head_bytes || lines >= max_head_lines
-        then return (Error "request head too large")
-        else loop (line :: acc) ~bytes ~lines:(lines + 1)
-    in
-    loop [] ~bytes:0 ~lines:0
-  ;;
-
-  let parse_header line =
-    match String.lsplit2 line ~on:':' with
-    | Some (name, value) when not (String.is_empty (String.strip name)) ->
-      Ok (String.strip name, String.strip value)
-    | Some _ | None -> Error (sprintf "malformed header line %S" line)
-  ;;
-
-  (* Comma-separated tokens, compared without case: "Connection: keep-alive,
-     Upgrade" is an upgrade request. *)
-  let tokens headers name =
-    Httpun.Headers.get_multi headers name
-    |> List.concat_map ~f:(String.split ~on:',')
-    |> List.map ~f:(fun s -> String.lowercase (String.strip s))
-  ;;
-
-  let has_token headers name token =
-    List.mem (tokens headers name) token ~equal:String.equal
-  ;;
-
-  let accept_proof key =
-    Digestif.SHA1.(digest_string (key ^ websocket_uuid) |> to_raw_string)
-    |> Base64.encode_exn ~pad:true
-  ;;
-
+  (* An answer is all the application's, except for what it repeats of the
+     request, which [Http_head] has checked. *)
   let write_response w ~status ~headers =
-    Writer.write w (sprintf "HTTP/1.1 %s\r\n" status);
-    List.iter headers ~f:(fun (name, value) -> Writer.writef w "%s: %s\r\n" name value);
-    Writer.write w "\r\n"
+    let head =
+      { Http_head.first_line = "HTTP/1.1 " ^ status
+      ; headers = Httpun.Headers.of_list headers
+      }
+    in
+    match Http_head.write w head with
+    | Ok () -> ()
+    | Error why -> invalid_arg ("Fastws_async.Server: " ^ why)
   ;;
 
   (* A refused request is answered, not dropped: a client learns why. *)
-  let refuse w ~status ?(headers = []) why =
+  let refuse w ~status ?(headers = []) error =
     write_response
       w
       ~status
       ~headers:(headers @ [ "Content-Length", "0"; "Connection", "close" ]);
-    Writer.flushed w >>| fun () -> Or_error.error_string why
+    Writer.flushed w >>| fun () -> Error error
   ;;
 
-  let check_request lines =
+  let bad_request w why = refuse w ~status:"400 Bad Request" (Error.of_string why)
+
+  (* The value of a header that must be there once. *)
+  let single headers name =
+    match Httpun.Headers.get_multi headers name with
+    | [ value ] -> Ok value
+    | [] -> Error (`Bad ("missing " ^ name))
+    | _ :: _ :: _ -> Error (`Bad ("more than one " ^ name))
+  ;;
+
+  let parse_request_line line =
+    match String.split line ~on:' ' with
+    | [ "GET"; target; "HTTP/1.1" ] when not (String.is_empty target) -> Ok target
+    | _ -> Error (`Bad (sprintf "not a GET HTTP/1.1 request: %S" (String.prefix line 80)))
+  ;;
+
+  let parse_key headers =
     let open Result.Let_syntax in
-    let%bind request_line, header_lines =
-      match lines with
-      | [] -> Error (`Bad "empty request")
-      | l :: rest -> Ok (l, rest)
-    in
-    let%bind target =
-      match String.split request_line ~on:' ' with
-      | [ "GET"; target; "HTTP/1.1" ] -> Ok target
-      | _ -> Error (`Bad (sprintf "not a GET HTTP/1.1 request: %S" request_line))
-    in
-    let%bind headers =
-      List.map header_lines ~f:parse_header
-      |> Result.all
-      |> Result.map_error ~f:(fun e -> `Bad e)
-    in
-    let headers = Httpun.Headers.of_list headers in
+    let%bind key = single headers "Sec-WebSocket-Key" in
+    match Base64.decode key with
+    | Ok raw when String.length raw = 16 -> Ok key
+    | Ok _ | Error _ -> Error (`Bad "Sec-WebSocket-Key is not 16 base64 bytes")
+  ;;
+
+  let check_request ({ first_line; headers } : Http_head.t) =
+    let open Result.Let_syntax in
+    let%bind target = parse_request_line first_line in
+    let must ok why = if ok then Ok () else Error (`Bad why) in
+    let%bind (_ : string) = single headers "Host" in
     let%bind () =
-      if has_token headers "upgrade" "websocket"
-      then Ok ()
-      else Error (`Bad "missing Upgrade: websocket")
+      must (has_token headers "upgrade" "websocket") "missing Upgrade: websocket"
     in
     let%bind () =
-      if has_token headers "connection" "upgrade"
-      then Ok ()
-      else Error (`Bad "missing Connection: Upgrade")
+      must (has_token headers "connection" "upgrade") "missing Connection: Upgrade"
     in
     let%bind () =
-      match Httpun.Headers.get headers "sec-websocket-version" with
-      | Some v when String.equal (String.strip v) "13" -> Ok ()
-      | Some _ | None -> Error `Version
+      match Httpun.Headers.get_multi headers "sec-websocket-version" with
+      | [ "13" ] -> Ok ()
+      | _ -> Error `Version
     in
-    let%map key =
-      match Httpun.Headers.get headers "sec-websocket-key" with
-      | Some key ->
-        let key = String.strip key in
-        (match Base64.decode key with
-         | Ok raw when String.length raw = 16 -> Ok key
-         | Ok _ | Error _ -> Error (`Bad "Sec-WebSocket-Key is not 16 base64 bytes"))
-      | None -> Error (`Bad "missing Sec-WebSocket-Key")
-    in
+    let%map key = parse_key headers in
     { target; headers }, key
+  ;;
+
+  (* The 101 and the connection behind it. *)
+  let upgrade ~protocol ~extra_headers ~connection w (request, key) =
+    let subprotocol = protocol (tokens request.headers "sec-websocket-protocol") in
+    write_response
+      w
+      ~status:"101 Switching Protocols"
+      ~headers:
+        ([ "Upgrade", "websocket"
+         ; "Connection", "Upgrade"
+         ; "Sec-WebSocket-Accept", accept_proof key
+         ]
+         @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
+           [ "Sec-WebSocket-Protocol", p ])
+         @ extra_headers);
+    request, connection ()
   ;;
 
   let accept
@@ -653,46 +636,36 @@ module Server = struct
         of_frame
         to_frame
     =
-    read_head r
+    let r = Async_uri.Chunk_reader.of_reader r in
+    let connection () =
+      of_initialized
+        ~src
+        ?on_pong
+        ?on_close
+        ?monitor
+        ?hb
+        ?max_idle
+        r
+        w
+        Httpun.Headers.empty
+        of_frame
+        to_frame
+    in
+    Http_head.read ~max_bytes:max_head_bytes r
     >>= function
-    | Error why -> refuse w ~status:"400 Bad Request" why
-    | Ok lines ->
-      (match check_request lines with
-       | Error (`Bad why) -> refuse w ~status:"400 Bad Request" why
+    | Error why -> bad_request w ("request head: " ^ why)
+    | Ok head ->
+      (match check_request head with
+       | Error (`Bad why) -> bad_request w why
        | Error `Version ->
          refuse
            w
            ~status:"426 Upgrade Required"
            ~headers:[ "Sec-WebSocket-Version", "13" ]
-           "unsupported Sec-WebSocket-Version"
-       | Ok (request, key) ->
-         let chosen = protocol (tokens request.headers "sec-websocket-protocol") in
-         write_response
-           w
-           ~status:"101 Switching Protocols"
-           ~headers:
-             ([ "Upgrade", "websocket"
-              ; "Connection", "Upgrade"
-              ; "Sec-WebSocket-Accept", accept_proof key
-              ]
-              @ Option.value_map chosen ~default:[] ~f:(fun p ->
-                [ "Sec-WebSocket-Protocol", p ])
-              @ extra_headers);
-         let conn =
-           of_initialized
-             ~src
-             ?on_pong
-             ?on_close
-             ?monitor
-             ?hb
-             ?max_idle
-             (Async_uri.Chunk_reader.of_reader r)
-             w
-             Httpun.Headers.empty
-             of_frame
-             to_frame
-         in
-         Deferred.Or_error.return (request, conn))
+           (Error.of_string "unsupported Sec-WebSocket-Version")
+       | Ok checked ->
+         upgrade ~protocol ~extra_headers ~connection w checked
+         |> Deferred.Or_error.return)
   ;;
 
   (* One handler per connection. When it returns, the connection is closed, as
