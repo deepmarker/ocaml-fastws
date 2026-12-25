@@ -1,0 +1,18 @@
+(** The head of an HTTP/1.1 message, all there is to a WebSocket handshake: a
+    first line, header lines, and a blank one. *)
+
+open Core
+open Async
+
+type t =
+  { first_line : string
+  ; headers : Httpun.Headers.t
+  }
+
+(** Read a head of at most [max_bytes], and nothing after it. An error says what
+    is wrong with it, or that the peer hung up. *)
+val read : max_bytes:int -> Async_uri.Chunk_reader.t -> (t, string) Deferred.Result.t
+
+(** Write a head. An error, and nothing written, when a line has a control
+    character: it would let whoever chose its content add lines. *)
+val write : Writer.t -> t -> (unit, string) Result.t

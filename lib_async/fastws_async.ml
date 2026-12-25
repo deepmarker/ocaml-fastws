@@ -473,8 +473,7 @@ let connect
       to_frame
   =
   connect ?extra_headers ?extensions ?protocols ?monitor src url r w
-  >>|? fun (exts, r2, w2) ->
-  let dec = dec_of_exts `Client exts in
+  >>|? fun (dec, r2, w2) ->
   after_init
     ?transport
     ?hb

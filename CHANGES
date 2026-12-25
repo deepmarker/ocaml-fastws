@@ -3,6 +3,8 @@ Unreleased
 
 Behaviour to watch when upgrading:
 
+- A client refuses a server whose answer lacks `Connection: Upgrade`, or accepts
+  a subprotocol or an extension that was not offered.
 - A message over 100 MiB fails the connection, counting all its fragments and
   once decompressed. Only the length of a single frame used to be limited.
 
@@ -10,11 +12,16 @@ Fixed:
 
 - Masking keys and `Sec-WebSocket-Key` came from OCaml's unseeded generator, the
   same in every process. They come from the system's (`getentropy`).
-- A few hundred kilobytes of compressed data could fill the memory.
+- A handshake answer that arrived in two pieces was never read, and kept a
+  processor busy for ever.
+- A refused handshake could raise past the caller.
+- A few hundred kilobytes of compressed data could fill the memory, even on a
+  connection where compression was not negotiated.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.
-- What a peer sends is escaped in logs.
+- What a peer sends is escaped in logs. Of a handshake, the values of the
+  client's headers and the cookies of the answer are not logged.
 
 Earlier in this release:
 

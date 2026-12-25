@@ -294,6 +294,99 @@ let read_error_ends_the_pipe () =
      | `Result (`Ok _) | `Timeout -> false)
 ;;
 
+let within ?(sec = 3) what d =
+  Clock_ns.with_timeout (Time_ns.Span.of_int_sec sec) d
+  >>| function
+  | `Result x -> x
+  | `Timeout -> failf "%s: not in time" what
+;;
+
+(* A server whose every byte the test chooses. [answer] gets the 101 this client
+   expects; the deferred is what the client sent after its request, up to its
+   end of file. *)
+let raw_server ?(read = Reader.contents) answer =
+  let ended = Ivar.create () in
+  Tcp.Server.create
+    ~on_handler_error:`Raise
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    (fun _ r w ->
+       let rec key acc =
+         Reader.read_line r
+         >>= function
+         | `Eof | `Ok "" -> return acc
+         | `Ok l ->
+           (match String.lsplit2 l ~on:':' with
+            | Some (k, v) when String.Caseless.equal k "sec-websocket-key" ->
+              key (String.strip v)
+            | _ -> key acc)
+       in
+       key ""
+       >>= fun key ->
+       answer
+         w
+         (sprintf
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: %s\r\n\
+             \r\n"
+            (Fastws_async.Raw.accept_proof key));
+       read r >>| Ivar.fill_if_empty ended)
+  >>| fun server -> server, Ivar.read ended
+;;
+
+let connect ?timeout server =
+  Fastws_async.connect_or_error ?timeout payload text (url server "/")
+;;
+
+(* It used to spin on the first half, at 100% of a processor, for ever. *)
+let split_answer () =
+  raw_server (fun w answer ->
+    let half = String.length answer / 2 in
+    Writer.write w (String.prefix answer half);
+    Clock_ns.after (Time_ns.Span.of_int_ms 50)
+    >>> fun () -> Writer.write w (String.drop_prefix answer half ^ "\x81\x02hi"))
+  >>= fun (server, _) ->
+  within "the connection" (connect server)
+  >>| ok_exn
+  >>= fun conn ->
+  within "the message" (Pipe.read (Fastws_async.r conn))
+  >>= fun got ->
+  check bool "the first message is not lost" true (Poly.equal got (`Ok "hi"));
+  Pipe.close (Fastws_async.w conn);
+  Tcp.Server.close server
+;;
+
+(* What a client may get instead of an answer. All are errors, none raises, and
+   none leaves its socket behind. *)
+let bad_answers () =
+  let timeout = Time_ns.Span.of_int_ms 200 in
+  Deferred.List.iter
+    ~how:`Parallel
+    [ ("junk", fun _ -> "junk\r\n\r\n")
+    ; ("a refusal", fun _ -> "HTTP/1.1 403 Forbidden\r\n\r\njunk")
+    ; ("a status out of range", fun _ -> "HTTP/1.1 9999 X\r\n\r\n")
+    ; ( "a status in hexadecimal"
+      , fun a -> String.substr_replace_first a ~pattern:"101" ~with_:"0x65" )
+    ; ("an endless head", fun _ -> "HTTP/1.1 101 X\r\nX: " ^ String.make 100_000 'x')
+    ; ( "compression answered wrong"
+      , fun a ->
+          String.chop_suffix_exn a ~suffix:"\r\n"
+          ^ "Sec-WebSocket-Extensions: permessage-deflate; x\r\n\r\n" )
+    ; ( "a subprotocol not offered"
+      , fun a ->
+          String.chop_suffix_exn a ~suffix:"\r\n" ^ "Sec-WebSocket-Protocol: x\r\n\r\n" )
+    ]
+    ~f:(fun (what, f) ->
+      raw_server (fun w answer -> Writer.write w (f answer))
+      >>= fun (server, ended) ->
+      within what (connect ~timeout server)
+      >>= fun result ->
+      check bool what true (Or_error.is_error result);
+      within (what ^ ": the end of its socket") ended
+      >>= fun (_ : string) -> Tcp.Server.close server)
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -307,6 +400,10 @@ let () =
            ; test_case "refusals" `Quick refusals
            ; test_case "pong is unmasked" `Quick pong_is_unmasked
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
+           ] )
+       ; ( "client"
+         , [ test_case "answer in two pieces" `Quick split_answer
+           ; test_case "bad answers" `Quick bad_answers
            ] )
        ]);
   never_returns (Scheduler.go ())

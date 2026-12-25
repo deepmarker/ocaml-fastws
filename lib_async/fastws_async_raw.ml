@@ -14,29 +14,214 @@ type err =
   | `Timeout
   ]
 
-let to_error _x = Error.createf "xxx"
-let to_or_error = Deferred.Result.map_error ~f:(fun _x -> Error.createf "xxx")
+let to_error : err -> Error.t = function
+  | `Timeout -> Error.of_string "websocket handshake timed out"
+  | `Invalid_response r ->
+    Error.createf
+      "websocket handshake refused: HTTP %d %s"
+      (Httpun.Status.to_code r.status)
+      r.reason
+  | `Connection_error (`Exn exn) -> Error.of_exn exn
+  | `Connection_error (`Malformed_response msg) ->
+    Error.createf "malformed websocket handshake response: %s" msg
+  | `Connection_error (`Invalid_response_body_length r) ->
+    Error.createf
+      "websocket handshake response has an invalid body length: HTTP %d"
+      (Httpun.Status.to_code r.status)
+;;
+
+let to_or_error d = Deferred.Result.map_error d ~f:to_error
 
 let merge_headers h1 h2 =
   Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
 ;;
 
-let response_handler src w iv nonce crypto r _body =
-  let module Crypto = (val crypto : CRYPTO) in
-  Logs.debug ~src (fun m -> m "%a" Response.pp_hum r);
-  let upgrade_hdr = Option.map ~f:String.lowercase (Headers.get r.headers "upgrade") in
-  let sec_ws_accept_hdr = Headers.get r.headers "sec-websocket-accept" in
-  let expected_sec =
-    let open Digestif.SHA1 in
-    digest_string (nonce ^ websocket_uuid) |> to_raw_string |> Base64.encode_exn
-  in
-  match r.version, r.status, upgrade_hdr, sec_ws_accept_hdr with
-  | { major = 1; minor = 1 }, `Switching_protocols, Some "websocket", Some v
-    when String.equal v expected_sec -> Ivar.fill_if_empty iv (Ok r)
+let parse_extension_value s =
+  (* Parse: extension-name [; param=value]* *)
+  match String.lsplit2 s ~on:';' with
+  | None -> String.strip s, []
+  | Some (name, params) ->
+    let parse_param p =
+      match String.lsplit2 (String.strip p) ~on:'=' with
+      | None -> String.strip p, None
+      | Some (k, v) -> String.strip k, Some (String.strip v)
+    in
+    let params = String.split params ~on:';' |> List.map ~f:parse_param in
+    String.strip name, params
+;;
+
+let get_extensions (headers : Headers.t) =
+  Headers.get_multi headers "sec-websocket-extensions"
+  |> List.concat_map ~f:(String.split ~on:',')
+  |> List.map ~f:parse_extension_value
+;;
+
+let set_extensions exts =
+  match exts with
+  | [] -> Headers.empty
   | _ ->
-    don't_wait_for (Writer.close w);
-    Logs.err ~src (fun m -> m "Invalid response %a" Response.pp_hum r);
-    Ivar.fill_if_empty iv (Error (`Invalid_response r))
+    let format_param (k, v) =
+      match v with
+      | None -> k
+      | Some value -> k ^ "=" ^ value
+    in
+    let format_extension (name, params) =
+      match params with
+      | [] -> name
+      | _ ->
+        let params_str = String.concat ~sep:"; " (List.map params ~f:format_param) in
+        name ^ "; " ^ params_str
+    in
+    let value = String.concat ~sep:", " (List.map exts ~f:format_extension) in
+    Headers.of_list [ "sec-websocket-extensions", value ]
+;;
+
+let tokens headers name =
+  Headers.get_multi headers name
+  |> List.concat_map ~f:(String.split ~on:',')
+  |> List.map ~f:String.strip
+;;
+
+let has_token headers name token =
+  List.mem (tokens headers name) token ~equal:String.Caseless.equal
+;;
+
+let accept_proof key =
+  Digestif.SHA1.(digest_string (key ^ websocket_uuid) |> to_raw_string)
+  |> Base64.encode_exn
+;;
+
+(* The compression a server's answer agrees to, if any. It may only accept what
+   was offered, and only limit the client's window if the client said it
+   could be (RFC 6455, section 4.1; RFC 7692, section 7.1.2.2). *)
+let agreed_deflate ~offer (headers : Headers.t) =
+  let is_offered name = List.Assoc.mem offer name ~equal:String.Caseless.equal in
+  let limits_window =
+    List.exists ~f:(fun (name, _) -> String.Caseless.equal name "client_max_window_bits")
+  in
+  match get_extensions headers with
+  | [] -> Ok None
+  | [ (name, params) ]
+    when String.Caseless.equal name Permessage_deflate.extension_name && is_offered name
+    ->
+    if limits_window params && not (is_offered "client_max_window_bits")
+    then Error "the server limits a window that was not offered"
+    else Result.map (Permessage_deflate.of_params `Client params) ~f:Option.some
+  | _ -> Error "the server accepts an extension that was not offered"
+;;
+
+(* What a client must check before it takes the connection for a WebSocket
+   (RFC 6455, section 4.1). *)
+let check_response ~nonce ~offer ~protocols (r : Response.t) =
+  let check ok why = if ok then Ok () else Error why in
+  let open Result.Let_syntax in
+  let%bind () =
+    match r.version, r.status with
+    | { major = 1; minor = 1 }, `Switching_protocols -> Ok ()
+    | _ -> Error "not a 101"
+  in
+  let%bind () =
+    check (has_token r.headers "upgrade" "websocket") "no Upgrade: websocket"
+  in
+  let%bind () =
+    check (has_token r.headers "connection" "upgrade") "no Connection: Upgrade"
+  in
+  let%bind () =
+    check
+      (Option.equal
+         String.equal
+         (Headers.get r.headers "sec-websocket-accept")
+         (Some (accept_proof nonce)))
+      "wrong Sec-WebSocket-Accept"
+  in
+  let%bind () =
+    match Headers.get r.headers "sec-websocket-protocol" with
+    | None -> Ok ()
+    | Some protocol ->
+      check
+        (List.mem protocols protocol ~equal:String.equal)
+        "a subprotocol that was not offered"
+  in
+  agreed_deflate ~offer r.headers
+;;
+
+(* A server that never ends its response head must not fill the memory. *)
+let max_response_head = 64 * 1024
+
+(* [Int.of_string] would take 0x65 too. *)
+let parse_status code =
+  match String.length code = 3 && String.for_all code ~f:Char.is_digit with
+  | true -> Option.try_with (fun () -> Httpun.Status.of_code (Int.of_string code))
+  | false -> None
+;;
+
+let parse_response ({ first_line; headers } : Http_head.t) =
+  let malformed () =
+    Error (sprintf "not an HTTP response: %S" (String.prefix first_line 80))
+  in
+  match String.split first_line ~on:' ' with
+  | version :: code :: reason ->
+    (match Option.try_with (fun () -> Version.of_string version), parse_status code with
+     | Some version, Some status ->
+       let reason = String.concat ~sep:" " reason in
+       Ok { Response.version; status; reason; headers }
+     | _ -> malformed ())
+  | _ -> malformed ()
+;;
+
+let check_answer src ~nonce ~offer ~protocols (r : Response.t) =
+  let pp ppf (r : Response.t) =
+    Response.pp_hum ppf { r with headers = Headers.remove r.headers "set-cookie" }
+  in
+  Logs.debug ~src (fun m -> m "%a" pp r);
+  match check_response ~nonce ~offer ~protocols r with
+  | Ok deflate -> Ok deflate
+  | Error why ->
+    Logs.err ~src (fun m -> m "Invalid response (%s) %a" why pp r);
+    Error (`Invalid_response r)
+;;
+
+(* The host of the URL, without the port when it is the scheme's own. *)
+let host_header url =
+  match Uri.host url, Uri.port url with
+  | Some h, Some p -> [ "Host", h ^ ":" ^ Int.to_string p ]
+  | Some h, None -> [ "Host", h ]
+  | None, _ -> []
+;;
+
+let handshake
+      ?(extra_headers = Headers.empty)
+      ?(extensions = [ Permessage_deflate.extension_name, None ])
+      ?protocols
+      src
+      url
+      r
+      w
+  =
+  let nonce = Base64.encode_exn Crypto.(generate 16 |> to_string) in
+  let headers =
+    let extensions = Option.some_if (not (List.is_empty extensions)) extensions in
+    merge_headers
+      (Headers.add_list extra_headers (host_header url))
+      (Fastws.headers ?extensions ?protocols nonce)
+  in
+  let first_line = sprintf "GET %s HTTP/1.1" (Uri.path_and_query url) in
+  (* Names only: an application's credentials are in its headers and queries. *)
+  Logs.debug ~src (fun m ->
+    m
+      "GET %s, headers: %s"
+      (Uri.path url)
+      (String.concat ~sep:", " (List.map (Headers.to_list headers) ~f:fst)));
+  match Http_head.write w { first_line; headers } with
+  | Error why -> return (Error (`Connection_error (`Exn (Invalid_argument why))))
+  | Ok () ->
+    Http_head.read ~max_bytes:max_response_head r
+    >>| fun head ->
+    (match Result.bind head ~f:parse_response with
+     | Error why -> Error (`Connection_error (`Malformed_response why))
+     | Ok r ->
+       let protocols = Option.value protocols ~default:[] in
+       check_answer src ~nonce ~offer:extensions ~protocols r)
 ;;
 
 let write_iovecs src w iovecs =
@@ -47,35 +232,6 @@ let write_iovecs src w iovecs =
       a + len)
   in
   `Ok nbWritten
-;;
-
-let rec flush_req src conn w =
-  match Client_connection.next_write_operation conn with
-  | `Write iovecs ->
-    Client_connection.report_write_result conn (write_iovecs src w iovecs);
-    flush_req src conn w
-  | `Yield -> Client_connection.yield_writer conn (fun () -> flush_req src conn w)
-  | `Close _ -> ()
-;;
-
-let rec read_response conn r =
-  match Client_connection.next_read_operation conn with
-  | `Yield | `Close -> Deferred.unit
-  | `Read ->
-    Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk:(fun buf ~pos ~len ->
-      let nb_read = Client_connection.read conn buf ~off:pos ~len in
-      return (`Stop_consumed ((), nb_read)))
-    >>= (function
-     | `Eof ->
-       let buf = Bigstringaf.empty in
-       ignore (Client_connection.read_eof conn buf ~off:0 ~len:0);
-       Deferred.unit
-     | `Eof_with_unconsumed_data buf ->
-       let len = String.length buf in
-       let buf = Bigstringaf.of_string ~off:0 ~len buf in
-       ignore (Client_connection.read_eof conn buf ~off:0 ~len);
-       Deferred.unit
-     | `Stopped () -> read_response conn r)
 ;;
 
 let serialize src stream w =
@@ -232,58 +388,6 @@ let handle_chunk src w =
     | result -> Pipe.pushback w >>= fun () -> return result
 ;;
 
-let initialize
-      ?monitor
-      ?timeout
-      ?(extra_headers = Headers.empty)
-      ?(extensions = [ "permessage-deflate", None ])
-      ?protocols
-      src
-      url
-      r
-      w
-  =
-  let extensions =
-    match extensions with
-    | [] -> None
-    | _ -> Some extensions
-  in
-  let nonce = Base64.encode_exn Crypto.(generate 16 |> to_string) in
-  let headers =
-    match Uri.host url, Uri.port url with
-    | Some h, Some p -> Headers.add extra_headers "Host" (h ^ ":" ^ Int.to_string p)
-    | Some h, None -> Headers.add extra_headers "Host" h
-    | _ -> extra_headers
-  in
-  let headers = merge_headers headers (Fastws.headers ?extensions ?protocols nonce) in
-  let req = Request.create ~headers `GET (Uri.path_and_query url) in
-  let ok = Ivar.create () in
-  let error_handler e =
-    don't_wait_for (Writer.close w);
-    Ivar.fill_exn ok (Error (`Connection_error e))
-  in
-  let response_handler = response_handler src w ok nonce (module Crypto) in
-  let conn = Client_connection.create () in
-  let _body =
-    Client_connection.request
-      ~flush_headers_immediately:true
-      conn
-      req
-      ~error_handler
-      ~response_handler
-  in
-  flush_req src conn w;
-  don't_wait_for (Scheduler.within' ?monitor (fun () -> read_response conn r));
-  Logs_async.debug ~src (fun m -> m "%a" Request.pp_hum req)
-  >>= fun () ->
-  let timeout =
-    match timeout with
-    | None -> Deferred.never ()
-    | Some timeout -> Clock.after timeout >>| fun () -> Error `Timeout
-  in
-  Deferred.any [ Ivar.read ok; timeout ]
-;;
-
 let mk_r2 src r w =
   (* This should return when the connection is closed. But in
      practice, it does not work well, i.e. the connection can be dead
@@ -348,69 +452,29 @@ let mk_w2 ?monitor mask src w r =
          ])
 ;;
 
-let parse_extension_value s =
-  (* Parse: extension-name [; param=value]* *)
-  match String.lsplit2 s ~on:';' with
-  | None -> String.strip s, []
-  | Some (name, params) ->
-    let parse_param p =
-      match String.lsplit2 (String.strip p) ~on:'=' with
-      | None -> String.strip p, None
-      | Some (k, v) -> String.strip k, Some (String.strip v)
-    in
-    let params = String.split params ~on:';' |> List.map ~f:parse_param in
-    String.strip name, params
-;;
-
-let get_extensions (headers : Headers.t) =
-  Headers.fold headers ~init:[] ~f:(fun k v acc ->
-    if String.Caseless.equal k "sec-websocket-extensions"
-    then (
-      (* Split by comma for multiple extensions in one header *)
-      let exts = String.split v ~on:',' |> List.map ~f:parse_extension_value in
-      exts @ acc)
-    else acc)
-;;
-
-let set_extensions exts =
-  match exts with
-  | [] -> Headers.empty
-  | _ ->
-    let format_param (k, v) =
-      match v with
-      | None -> k
-      | Some value -> k ^ "=" ^ value
-    in
-    let format_extension (name, params) =
-      match params with
-      | [] -> name
-      | _ ->
-        let params_str = String.concat ~sep:"; " (List.map params ~f:format_param) in
-        name ^ "; " ^ params_str
-    in
-    let value = String.concat ~sep:", " (List.map exts ~f:format_extension) in
-    Headers.of_list [ "sec-websocket-extensions", value ]
+let of_initialized ?monitor ?(mask = false) src r w =
+  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src r)
+  , Pipe.create_writer (mk_w2 ?monitor mask src w) )
 ;;
 
 let connect ?extra_headers ?extensions ?protocols ?timeout ?monitor src url r w =
-  initialize ?timeout ?extra_headers ?extensions ?protocols src url r w
+  let answer = handshake ?extra_headers ?extensions ?protocols src url r w in
+  (match timeout with
+   | None -> answer
+   | Some timeout ->
+     Clock_ns.with_timeout timeout answer
+     >>| (function
+      | `Result answer -> answer
+      | `Timeout -> Error `Timeout))
   >>| function
   | Error _ as res ->
     (* Free resources! *)
     don't_wait_for (Async_uri.Chunk_reader.close r);
     don't_wait_for (Writer.close w);
     res
-  | Ok resp ->
-    let exts = get_extensions resp.headers in
-    Result.return
-      ( exts
-      , Pipe.create_reader ~close_on_exception:false (mk_r2 src r)
-      , Pipe.create_writer (mk_w2 ?monitor true src w) )
-;;
-
-let of_initialized ?monitor ?(mask = false) src r w =
-  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src r)
-  , Pipe.create_writer (mk_w2 ?monitor mask src w) )
+  | Ok deflate ->
+    let r2, w2 = of_initialized ?monitor ~mask:true src r w in
+    Ok (deflate, r2, w2)
 ;;
 
 (*---------------------------------------------------------------------------

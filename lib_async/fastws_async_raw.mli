@@ -17,24 +17,33 @@ type err =
 val to_error : err -> Error.t
 val to_or_error : ('a, err) Deferred.Result.t -> 'a Deferred.Or_error.t
 
+(** [timeout] is how long the server has to answer the handshake. The
+    compression returned is the one agreed on. *)
 val connect
   :  ?extra_headers:Headers.t
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
-  -> ?timeout:Time_float.Span.t
+  -> ?timeout:Time_ns.Span.t
   -> ?monitor:Monitor.t
   -> Logs.src
   -> Uri.t
   -> Async_uri.Chunk_reader.t
   -> Writer.t
-  -> ( (string * (string * string option) list) list
-       * Frame.t Pipe.Reader.t
-       * Frame.t Pipe.Writer.t
+  -> ( Permessage_deflate.t option * Frame.t Pipe.Reader.t * Frame.t Pipe.Writer.t
        , err )
        Deferred.Result.t
 
 val get_extensions : Headers.t -> (string * (string * string option) list) list
 val set_extensions : (string * (string * string option) list) list -> Headers.t
+
+(** The elements of a comma-separated header, over all the lines that have it. *)
+val tokens : Headers.t -> string -> string list
+
+(** Whether [token] is one of {!tokens}, whatever its case. *)
+val has_token : Headers.t -> string -> string -> bool
+
+(** The [Sec-WebSocket-Accept] a server answers to a [Sec-WebSocket-Key]. *)
+val accept_proof : string -> string
 
 val of_initialized
   :  ?monitor:Monitor.t
