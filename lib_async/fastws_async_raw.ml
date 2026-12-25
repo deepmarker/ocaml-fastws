@@ -237,10 +237,16 @@ let handshake
 let write_frame ~mask src w (frame : Frame.t) =
   (* A server never masks (RFC 6455, section 5.1), whatever the frame carries:
      one built from a frame the client sent may still hold its masking key. *)
-  let mask = if mask then Some Crypto.(to_string (generate 4)) else None in
-  let frame = { frame with header = { frame.header with mask } } in
+  let key = if mask then Some Crypto.(to_string (generate 4)) else None in
+  let length = String.length frame.payload in
+  let frame = { frame with header = { frame.header with mask = key; length } } in
   Logs.debug ~src (fun m -> m "-> %a" Frame.pp frame);
-  Writer.write_bytes w (Frame.to_bytes frame)
+  if mask
+  then Writer.write_bytes w (Frame.to_bytes frame)
+  else (
+    (* As it is, the payload needs no copy other than the writer's. *)
+    Writer.write_bytes w (Header.to_bytes frame.header);
+    Writer.write w frame.payload)
 ;;
 
 (* Decode chunks into [w] until the peer breaks the protocol, which is the last

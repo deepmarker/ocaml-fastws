@@ -98,6 +98,9 @@ module Header : sig
   (** A length that does not fit an [int] is parsed as [max_int]. *)
   val parse : ?pos:int -> ?len:int -> Bigstringaf.t -> parse_result
 
+  (** The header as it goes on the wire. *)
+  val to_bytes : t -> bytes
+
   val serialize : Faraday.t -> t -> unit
 end
 

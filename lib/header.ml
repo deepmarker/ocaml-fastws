@@ -128,8 +128,10 @@ let blit { opcode; rsv; final; length; mask } b ~pos =
   Option.iter (fun key -> Bytes.blit_string key 0 b after_length 4) mask
 ;;
 
-let serialize faraday t =
+let to_bytes t =
   let b = Bytes.create (size t) in
   blit t b ~pos:0;
-  Faraday.write_bytes faraday b
+  b
 ;;
+
+let serialize faraday t = Faraday.write_bytes faraday (to_bytes t)
