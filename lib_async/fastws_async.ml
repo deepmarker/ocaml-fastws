@@ -537,8 +537,17 @@ module Server = struct
 
   (* The 101 and the connection behind it. The application chose some of its
      headers, and may have chosen one that cannot be written. *)
-  let upgrade ~protocol ~extra_headers ~connection w (request, key) =
+  let upgrade ~protocol ~deflate ~extra_headers ~connection w (request, key) =
     let subprotocol = protocol (tokens request.headers "sec-websocket-protocol") in
+    let extensions =
+      if deflate
+      then
+        Permessage_deflate.accept (get_extensions request.headers)
+        |> Option.map ~f:(fun params -> Permessage_deflate.extension_name, params)
+        |> Option.to_list
+      else []
+    in
+    let extensions = set_extensions extensions in
     let response =
       write_response
         w
@@ -550,10 +559,11 @@ module Server = struct
            ]
            @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
              [ "Sec-WebSocket-Protocol", p ])
+           @ Httpun.Headers.to_list extensions
            @ extra_headers)
     in
     match response with
-    | Ok () -> Deferred.Or_error.return (request, connection ())
+    | Ok () -> Deferred.Or_error.return (request, connection extensions)
     | Error why -> refuse w ~status:"500 Internal Server Error" (Error.of_string why)
   ;;
 
@@ -568,6 +578,7 @@ module Server = struct
         ?max_idle
         ?(authorize = fun (_ : request) -> Deferred.Or_error.ok_unit)
         ?(protocol = fun (_ : string list) -> None)
+        ?(deflate = false)
         ?(extra_headers = [])
         r
         w
@@ -575,7 +586,7 @@ module Server = struct
         to_frame
     =
     let r = Async_uri.Chunk_reader.of_reader r in
-    let connection () =
+    let connection extensions =
       of_initialized
         ~src
         ?max_message_size
@@ -586,7 +597,7 @@ module Server = struct
         ?max_idle
         r
         w
-        Httpun.Headers.empty
+        extensions
         of_frame
         to_frame
     in
@@ -618,7 +629,8 @@ module Server = struct
               ~status:"503 Service Unavailable"
               (Error.of_string "no authorization in time")
           | `Result (Error why) -> refuse w ~status:"403 Forbidden" why
-          | `Result (Ok ()) -> upgrade ~protocol ~extra_headers ~connection w checked))
+          | `Result (Ok ()) ->
+            upgrade ~protocol ~deflate ~extra_headers ~connection w checked))
   ;;
 
   (* Accepting one connection more than the process may have open files raises,
@@ -645,6 +657,7 @@ module Server = struct
         ?max_idle
         ?authorize
         ?protocol
+        ?deflate
         ?extra_headers
         ?(on_refused = fun (_ : Socket.Address.Inet.t) (_ : Error.t) -> ())
         where
@@ -669,6 +682,7 @@ module Server = struct
         ?max_idle
         ?authorize
         ?protocol
+        ?deflate
         ?extra_headers
         r
         w

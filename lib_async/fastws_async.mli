@@ -264,7 +264,10 @@ module Server : sig
       after that.
 
       [protocol] picks one of the subprotocols the client offered, in the
-      order offered; by default none is.
+      order offered; by default none is. [deflate], off by default, accepts
+      permessage-deflate from a client that offers it. It costs up to some
+      300 KiB per connection, and tells the length of the compressed messages:
+      not for one that has a secret and something an attacker chose in it.
       [extra_headers] go on the 101. The other optional arguments are the
       common ones, above. *)
   val accept
@@ -278,6 +281,7 @@ module Server : sig
     -> ?max_idle:Time_ns.Span.t
     -> ?authorize:(request -> unit Deferred.Or_error.t)
     -> ?protocol:(string list -> string option)
+    -> ?deflate:bool
     -> ?extra_headers:(string * string) list
     -> Reader.t
     -> Writer.t
@@ -305,6 +309,7 @@ module Server : sig
     -> ?max_idle:Time_ns.Span.t
     -> ?authorize:(request -> unit Deferred.Or_error.t)
     -> ?protocol:(string list -> string option)
+    -> ?deflate:bool
     -> ?extra_headers:(string * string) list
     -> ?on_refused:(Socket.Address.Inet.t -> Error.t -> unit)
     -> (Socket.Address.Inet.t, 'port) Tcp.Where_to_listen.t

@@ -16,9 +16,9 @@ connection that looks alive but delivers nothing is the failure that matters.
   hold. `Server.serve` runs a handler per connection on a TCP listener. The
   server answers malformed and wrong-version upgrades with 400 and 426, and
   never masks its frames.
-- **permessage-deflate** ([RFC 7692]) on the client side, including the
-  no-context-takeover variants exchanges negotiate, with zlib streams reused
-  across messages.
+- **permessage-deflate** ([RFC 7692]) on both sides, with every parameter of the
+  RFC, and zlib streams reused across messages. The client offers it by default;
+  the server accepts it with `~deflate:true`.
 - **Liveness.** `hb` sends periodic pings to keep the socket warm. `max_idle`
   closes the connection when the peer has sent no data for that long. Pongs
   deliberately don't count: the peer's WebSocket library answers them even
@@ -79,8 +79,7 @@ let main () =
   >>= fun _server -> Deferred.never ()
 ```
 
-The server doesn't offer permessage-deflate, which the RFC allows: clients
-then send uncompressed frames. `bin/wsecho.ml` is this example as a program.
+`bin/wsecho.ml` is this example as a program.
 
 ## Security
 

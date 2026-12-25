@@ -403,6 +403,35 @@ let slow_handshake () =
   Tcp.Server.close server
 ;;
 
+let compressed_echo () =
+  Fastws_async.Server.serve
+    ~deflate:true
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ (request : Fastws_async.Server.request) conn ->
+       check
+         (option string)
+         "offered by default"
+         (Some "permessage-deflate")
+         (Httpun.Headers.get request.headers "sec-websocket-extensions");
+       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
+  >>= fun server ->
+  Fastws_async.connect_or_error payload text (url server "/")
+  >>| Or_error.ok_exn
+  >>= fun conn ->
+  Deferred.List.iter ~how:`Sequential [ "hello"; ""; ""; "hello" ] ~f:(fun m ->
+    Pipe.write (Fastws_async.w conn) m
+    >>= fun () ->
+    within "the echo" (Pipe.read_exactly (Fastws_async.r conn) ~num_values:1)
+    >>| function
+    | `Exactly q -> check string "echoed" m (Queue.get q 0)
+    | _ -> fail "closed")
+  >>= fun () ->
+  Fastws_async.close conn;
+  Tcp.Server.close server
+;;
+
 (* A server whose every byte the test chooses. [answer] gets the 101 this client
    expects; the deferred is what the client sent after its request, up to its
    end of file. *)
@@ -926,6 +955,7 @@ let () =
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "slow handshake" `Quick slow_handshake
+           ; test_case "compressed echo" `Quick compressed_echo
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
            ; test_case "slow authorization" `Quick slow_authorization
            ; test_case "an answer that cannot be written" `Quick unwritable_answer

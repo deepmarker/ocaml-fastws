@@ -1,5 +1,5 @@
 (* A WebSocket echo server, the smallest use of [Fastws_async.Server]: every
-   text or binary frame a client sends comes back as text.
+   text or binary message a client sends comes back as it was.
 
    Run: dune exec lib/fastws/bin/wsecho.exe -- -port 9001 *)
 
@@ -18,14 +18,15 @@ let () =
         in
         fun () ->
           Fastws_async.Server.serve
+            ~deflate:true
             ~on_refused:(fun addr e ->
               eprintf
                 !"refused %{Socket.Address.Inet}: %s\n%!"
                 addr
                 (Error.to_string_hum e))
             (Tcp.Where_to_listen.of_port port)
-            (fun (f : Fastws.Frame.t) -> f.payload)
-            (Fastws.Frame.String.textf "%s")
+            Fn.id
+            Fn.id
             (fun _addr request conn ->
                printf "connected: %s\n%!" request.target;
                Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
