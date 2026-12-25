@@ -105,6 +105,11 @@ module Frame : sig
     ; payload : string
     }
 
+  (** The frame as it goes on the wire, its payload masked with the header's key
+      if it has one. The length written is the payload's, whatever the header
+      says. *)
+  val to_bytes : t -> bytes
+
   val with_compressed_payload : t -> string -> t
   val compare : t -> t -> int
   val equal : t -> t -> bool
@@ -149,6 +154,7 @@ module Close_frame : sig
 end
 
 module Utf8 = Utf8
+module Mask = Mask
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker

@@ -38,7 +38,8 @@ Fixed:
 Added:
 
 - `?timeout` on `connect` and `with_connection`, and `close`.
-- `Fastws.Utf8`, an incremental validator. `uutf` is no longer needed.
+- `Fastws.Utf8`, an incremental validator, `Fastws.Mask` and
+  `Fastws.Frame.to_bytes`. `uutf` and `faraday-async` are no longer needed.
 
 Earlier in this release:
 

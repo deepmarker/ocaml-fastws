@@ -232,66 +232,13 @@ let handshake
        check_answer src ~nonce ~offers:(get_extensions headers) ~protocols r)
 ;;
 
-let write_iovecs src w iovecs =
-  let nbWritten =
-    List.fold_left iovecs ~init:0 ~f:(fun a ({ IOVec.len; _ } as iovec) ->
-      (try Writer.schedule_iovec w (Obj.magic iovec) with
-       | exn -> Logs.err ~src (fun m -> m "%a" Exn.pp exn));
-      a + len)
-  in
-  `Ok nbWritten
-;;
-
-let serialize src stream w =
-  Faraday_async.serialize
-    stream
-    ~yield:(fun _ -> Scheduler.yield ())
-    ~writev:(fun iov -> return (write_iovecs src w iov))
-;;
-
-let xor_char a b = Char.(unsafe_of_int (to_int a lxor to_int b))
-
-let xormask ~mask buf =
-  let open Bytes in
-  for i = 0 to length buf - 1 do
-    set buf i (xor_char (get buf i) mask.[i mod 4])
-  done
-;;
-
-let xormask_to_faraday ?mask buf t =
-  match mask with
-  | None -> Faraday.write_string t buf
-  | Some mask ->
-    String.iteri buf ~f:(fun i c -> Faraday.write_char t (xor_char c mask.[i mod 4]))
-;;
-
-let write_payload ?mask src w buf =
-  let serializer = Faraday.create (String.length buf + 6) in
-  xormask_to_faraday ?mask buf serializer;
-  Faraday.close serializer;
-  serialize src serializer w
-;;
-
-let write_frame mask src w ({ Frame.header; payload } as frame) =
-  let serializer = Faraday.create 6 in
-  let h =
-    match mask with
-    (* A server never masks (RFC 6455, section 5.1), whatever the frame
-       carries: a frame built from one the client sent -- the pong answering
-       its ping -- still holds the client's masking key. *)
-    | false -> { header with mask = None }
-    | true ->
-      let mask = Crypto.(to_string (generate 4)) in
-      { header with mask = Some mask }
-  in
-  Logs.debug ~src (fun m -> m "-> %a" Frame.pp { frame with header = h });
-  Header.serialize serializer h;
-  Faraday.close serializer;
-  serialize src serializer w
-  >>= fun () ->
-  match payload with
-  | "" -> Deferred.unit
-  | payload -> write_payload ?mask:h.mask src w payload
+let write_frame ~mask src w (frame : Frame.t) =
+  (* A server never masks (RFC 6455, section 5.1), whatever the frame carries:
+     one built from a frame the client sent may still hold its masking key. *)
+  let mask = if mask then Some Crypto.(to_string (generate 4)) else None in
+  let frame = { frame with header = { frame.header with mask } } in
+  Logs.debug ~src (fun m -> m "-> %a" Frame.pp frame);
+  Writer.write_bytes w (Frame.to_bytes frame)
 ;;
 
 module St = struct
@@ -307,7 +254,8 @@ module St = struct
   ;;
 
   let write w { h = header; payload; _ } =
-    Option.iter header.mask ~f:(fun mask -> xormask ~mask payload);
+    Option.iter header.mask ~f:(fun key ->
+      Mask.apply key ~offset:0 payload ~pos:0 ~len:(Bytes.length payload));
     let payload = Bytes.unsafe_to_string ~no_mutation_while_string_reachable:payload in
     Pipe.write_without_pushback_if_open w { Frame.header; payload }
   ;;
@@ -430,8 +378,7 @@ let mk_w2 ?monitor mask src w r =
   let consumer = Pipe.add_consumer r ~downstream_flushed in
   (* Will terminate if any of the following returns. *)
   let on_msg q =
-    Deferred.Queue.iter q ~how:`Sequential ~f:(write_frame mask src w)
-    >>= fun () ->
+    Queue.iter q ~f:(fun frame -> if Writer.is_open w then write_frame ~mask src w frame);
     (* flush writer *)
     Writer.flushed_or_failed_with_result w
     >>= function

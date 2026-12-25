@@ -2,6 +2,8 @@ open Core
 open Alcotest
 open Fastws
 
+let key = "\x01\x02\x03\x04"
+
 (* The stdlib's validator is the reference. Random bytes are seldom valid, so
    the pieces are characters, some of them broken. *)
 let utf8_agrees_with_stdlib () =
@@ -48,6 +50,20 @@ let utf8_agrees_with_stdlib () =
   check bool "both kinds were tried" true (!valid > 10_000 && !valid < 45_000)
 ;;
 
+let mask_in_pieces () =
+  let plain = String.init 100 ~f:Char.of_int_exn in
+  let expected =
+    String.mapi plain ~f:(fun i c ->
+      Char.of_int_exn (Char.to_int c lxor Char.to_int key.[i % 4]))
+  in
+  for cut = 0 to 40 do
+    let b = Bytes.of_string ("..." ^ plain ^ "...") in
+    Mask.apply key ~offset:0 b ~pos:3 ~len:cut;
+    Mask.apply key ~offset:cut b ~pos:(3 + cut) ~len:(100 - cut);
+    check string (sprintf "cut at %d" cut) ("..." ^ expected ^ "...") (Bytes.to_string b)
+  done
+;;
+
 let keys_differ () =
   let key () = Crypto.(to_string (generate 16)) in
   let keys = List.init 1000 ~f:(fun _ -> key ()) in
@@ -75,6 +91,7 @@ let () =
     "fastws decoder"
     [ ( "parts"
       , [ test_case "UTF-8" `Quick utf8_agrees_with_stdlib
+        ; test_case "masking" `Quick mask_in_pieces
         ; test_case "random keys" `Quick keys_differ
         ; test_case "logs" `Quick logs_are_escaped
         ] )

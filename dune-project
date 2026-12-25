@@ -42,7 +42,7 @@
   core
   async
   logs-async
-  faraday-async
+ 
   async-uri
   ppx_jane
   (alcotest :with-test)

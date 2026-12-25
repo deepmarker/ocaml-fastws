@@ -91,21 +91,39 @@ let parse ?(pos = 0) ?len buf =
   parse_aux buf pos len
 ;;
 
-let serialize t { opcode; rsv; final; length; mask } =
-  let open Faraday in
-  let b1 = Opcode.to_int opcode lor (rsv lsl 4) in
-  write_uint8 t (if final then 0x80 lor b1 else b1);
-  let len = if length < 126 then length else if length < 1 lsl 16 then 126 else 127 in
-  write_uint8
-    t
-    (match mask with
-     | None -> len
-     | Some _ -> 0x80 lor len);
-  if len = 126
-  then BE.write_uint16 t length
-  else if len = 127
-  then BE.write_uint64 t (Int64.of_int length);
-  match mask with
-  | None -> ()
-  | Some mask -> write_string t mask
+let size { length; mask; _ } =
+  let mask_size = if Option.is_some mask then 4 else 0 in
+  if length < 126
+  then 2 + mask_size
+  else if length < 1 lsl 16
+  then 4 + mask_size
+  else 10 + mask_size
+;;
+
+let blit { opcode; rsv; final; length; mask } b ~pos =
+  let fin_bit = if final then 0x80 else 0 in
+  let mask_bit = if Option.is_some mask then 0x80 else 0 in
+  Bytes.set_uint8 b pos (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode);
+  let after_length =
+    if length < 126
+    then (
+      Bytes.set_uint8 b (pos + 1) (mask_bit lor length);
+      pos + 2)
+    else if length < 1 lsl 16
+    then (
+      Bytes.set_uint8 b (pos + 1) (mask_bit lor 126);
+      Bytes.set_uint16_be b (pos + 2) length;
+      pos + 4)
+    else (
+      Bytes.set_uint8 b (pos + 1) (mask_bit lor 127);
+      Bytes.set_int64_be b (pos + 2) (Int64.of_int length);
+      pos + 10)
+  in
+  Option.iter (fun key -> Bytes.blit_string key 0 b after_length 4) mask
+;;
+
+let serialize faraday t =
+  let b = Bytes.create (size t) in
+  blit t b ~pos:0;
+  Faraday.write_bytes faraday b
 ;;

@@ -81,6 +81,7 @@ module Header = Header
 module Frame = Frame
 module Close_frame = Close_frame
 module Utf8 = Utf8
+module Mask = Mask
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker
