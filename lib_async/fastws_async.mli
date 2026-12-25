@@ -55,7 +55,8 @@ val close : (_, _) t -> unit
     and in fragments: a server that faces clients it does not trust wants a much
     smaller limit.
 
-    [on_pong] is called on each pong, with the time it carries if it has one.
+    [on_pong] is called on each pong, with the time the ping left when the pong
+    answers one of [hb]'s.
 
     [on_close] is called once, with the first valid Close frame received from
     the peer, before the pipes are closed. It is not called for an end of file

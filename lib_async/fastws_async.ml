@@ -24,18 +24,21 @@ module State = struct
     ; mutable late_pong : Frame.t option
       (** The answer to the last ping, held back while {!Pipe.pushback} says
           that the peer is not reading. *)
+    ; opened : Time_ns.t
     ; mutable last_recv : Time_ns.t
       (** When a frame was last read from the peer, of any kind -- a pong, a
             close, a data frame. What {!liveness} watches. *)
     }
 
   let create ?dec ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
+    let now = Time_ns.now () in
     { on_pong
     ; on_close
     ; conn_state = Open
     ; dec
     ; late_pong = None
-    ; last_recv = Time_ns.now ()
+    ; opened = now
+    ; last_recv = now
     }
   ;;
 
@@ -64,6 +67,17 @@ let pong (st : State.t) w2 payload =
     st.late_pong <- None
 ;;
 
+(* The time a pong carries back, when it answers one of our {!heartbeat}s. The
+   peer may send a pong unasked, with anything in it. *)
+let sent_at (st : State.t) payload =
+  match String.length payload with
+  | 8 ->
+    Int63.of_int64 (Stdlib.String.get_int64_ne payload 0)
+    |> Option.map ~f:Time_ns.of_int63_ns_since_epoch
+    |> Option.filter ~f:(Time_ns.between ~low:st.opened ~high:(Time_ns.now ()))
+  | _ -> None
+;;
+
 let r3_of_r2 src (st : State.t) w2 ({ Frame.header; payload } as frame) =
   match header.opcode with
   | Ping ->
@@ -90,26 +104,8 @@ let r3_of_r2 src (st : State.t) w2 ({ Frame.header; payload } as frame) =
             m "Remote endpoint closed connection with error %a" Close_frame.pp close));
        Error None)
   | Pong ->
-    (match String.length payload with
-     | 0 ->
-       st.on_pong None;
-       Logs.debug ~src (fun m -> m "<- PONG");
-       Ok None
-     | _ ->
-       if String.length payload = 8
-       then (
-         let old =
-           let buf = Bytes.unsafe_of_string_promise_no_mutation payload in
-           let ts = Bytes.unsafe_get_int64 buf 0 in
-           Time_ns.of_int63_ns_since_epoch (Int63.of_int64_exn ts)
-         in
-         Logs.debug ~src (fun m -> m "<- PONG old: %a" Time_ns.pp old);
-         st.on_pong (Some old))
-       else (
-         st.on_pong None;
-         Logs.debug ~src (fun m -> m "<- PONG %s" payload));
-       ();
-       Ok None)
+    st.on_pong (sent_at st payload);
+    Ok None
   | Text | Binary -> Ok (Some frame)
   | Continuation -> assert false
   | Ctrl _ | Nonctrl _ ->

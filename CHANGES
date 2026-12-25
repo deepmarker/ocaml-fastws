@@ -33,6 +33,8 @@ Fixed:
 - A few hundred kilobytes of compressed data could fill the memory, even on a
   connection where compression was not negotiated.
 - A peer sending pings and not reading the pongs could fill the memory.
+- A pong of eight bytes that did not answer one of our pings could raise, or
+  report a round trip of centuries.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.
