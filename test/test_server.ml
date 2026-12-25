@@ -308,6 +308,34 @@ let status server request =
   | status :: _ -> status
 ;;
 
+(* A browser sends cookies along with an upgrade that any page asks for: the
+   Origin is what tells them apart. *)
+let authorization () =
+  let handled = ref 0 in
+  let authorize (r : Fastws_async.Server.request) =
+    match Httpun.Headers.get r.headers "origin" with
+    | Some "https://good.example" -> Deferred.Or_error.ok_unit
+    | _ -> Deferred.Or_error.error_string "origin"
+  in
+  Fastws_async.Server.serve
+    ~authorize
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ _ ->
+       incr handled;
+       Deferred.unit)
+  >>= fun server ->
+  status server (upgrade ~extra:"Origin: https://evil.example\r\n" ())
+  >>= fun evil ->
+  check string "another origin" "HTTP/1.1 403 Forbidden" evil;
+  check int "never reaches the handler" 0 !handled;
+  status server (upgrade ~extra:"Origin: https://good.example\r\n" ())
+  >>= fun good ->
+  check string "ours" "HTTP/1.1 101 Switching Protocols" good;
+  Tcp.Server.close server
+;;
+
 let bad_heads () =
   echo_server ~protocol:List.hd ()
   >>= fun (server, _, _) ->
@@ -858,6 +886,7 @@ let () =
            ; test_case "refusals" `Quick refusals
            ; test_case "pong is unmasked" `Quick pong_is_unmasked
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
+           ; test_case "authorization" `Quick authorization
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "slow handshake" `Quick slow_handshake

@@ -82,6 +82,30 @@ let main () =
 The server doesn't offer permessage-deflate, which the RFC allows: clients
 then send uncompressed frames. `bin/wsecho.ml` is this example as a program.
 
+## Security
+
+What the library does by itself, for a client or a server:
+
+- Unpredictable masking keys, from the system's generator.
+- Bounds on everything a peer controls: the handshake's size and duration, the
+  size of a message (`max_message_size`, also once decompressed), queued pongs,
+  the time a closing connection lasts, and a server's connections.
+- Certificates and host names are verified on `wss://`, by [async-uri].
+- What a peer sends is escaped in logs, and credentials are left out of them.
+  Logging at debug level does write the text of the messages.
+
+What only the application can do:
+
+- **Check the `Origin`.** Browsers do not apply the same-origin policy to
+  WebSockets and send cookies along, so any page can open a connection as its
+  visitor. `Server.accept ~authorize` is called before the upgrade is answered,
+  and is also the place for authentication. By default everyone is accepted.
+- **Use `wss://`.** `Server.serve` listens on plain TCP: put it behind a TLS
+  proxy, or give `Server.accept` a TLS reader and writer.
+- Validate what messages contain, and check permissions on each of them.
+- Lower `max_message_size` on a server: the default, 100 MiB, is a client's.
+- Limit the rate of messages and the connections per address.
+
 ## Building
 
 ```sh

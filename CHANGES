@@ -57,7 +57,8 @@ Fixed:
 
 Added:
 
-- `Server.accept ?handshake_timeout` and `?max_message_size`;
+- `Server.accept ?authorize`, to check the `Origin` or credentials before
+  answering (403), `?handshake_timeout` and `?max_message_size`;
   `Server.serve ?max_connections`.
 - `?max_message_size` on every connection, `?timeout` on `connect` and
   `with_connection`, and `close`.

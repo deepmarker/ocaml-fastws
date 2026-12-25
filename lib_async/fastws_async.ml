@@ -567,6 +567,7 @@ module Server = struct
         ?monitor
         ?hb
         ?max_idle
+        ?(authorize = fun (_ : request) -> Deferred.Or_error.ok_unit)
         ?(protocol = fun (_ : string list) -> None)
         ?(extra_headers = [])
         r
@@ -608,9 +609,13 @@ module Server = struct
            ~status:"426 Upgrade Required"
            ~headers:[ "Sec-WebSocket-Version", "13" ]
            (Error.of_string "unsupported Sec-WebSocket-Version")
-       | Ok checked ->
-         upgrade ~protocol ~extra_headers ~connection w checked
-         |> Deferred.Or_error.return)
+       | Ok ((request, _) as checked) ->
+         authorize request
+         >>= (function
+          | Error why -> refuse w ~status:"403 Forbidden" why
+          | Ok () ->
+            upgrade ~protocol ~extra_headers ~connection w checked
+            |> Deferred.Or_error.return))
   ;;
 
   (* Accepting one connection more than the process may have open files raises,
@@ -635,6 +640,7 @@ module Server = struct
         ?monitor
         ?hb
         ?max_idle
+        ?authorize
         ?protocol
         ?extra_headers
         ?(on_refused = fun (_ : Socket.Address.Inet.t) (_ : Error.t) -> ())
@@ -658,6 +664,7 @@ module Server = struct
         ?monitor
         ?hb
         ?max_idle
+        ?authorize
         ?protocol
         ?extra_headers
         r

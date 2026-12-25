@@ -251,8 +251,14 @@ module Server : sig
   (** Read the client's upgrade request from [r], check it, and answer on [w]:
       101 and the connection on success; 426 (with the supported version) for
       a [Sec-WebSocket-Version] other than 13; 408 when the request is not
-      complete after [handshake_timeout], 10 s by default; 400 for anything else that is not an upgrade request.
+      complete after [handshake_timeout], 10 s by default; 403 when [authorize]
+      returns an error; 400 for anything else that is not an upgrade request.
       The request head is bounded (16 KiB).
+
+      {b Anyone can connect until [authorize] says otherwise}, a web page the
+      user of a browser happens to visit included: browsers do not apply the
+      same-origin policy to WebSockets, and send the cookies along. It is the
+      place to check the [Origin], and the credentials if there are any.
 
       [protocol] picks one of the subprotocols the client offered, in the
       order offered; by default none is.
@@ -267,6 +273,7 @@ module Server : sig
     -> ?monitor:Monitor.t
     -> ?hb:Time_ns.Span.t
     -> ?max_idle:Time_ns.Span.t
+    -> ?authorize:(request -> unit Deferred.Or_error.t)
     -> ?protocol:(string list -> string option)
     -> ?extra_headers:(string * string) list
     -> Reader.t
@@ -293,6 +300,7 @@ module Server : sig
     -> ?monitor:Monitor.t
     -> ?hb:Time_ns.Span.t
     -> ?max_idle:Time_ns.Span.t
+    -> ?authorize:(request -> unit Deferred.Or_error.t)
     -> ?protocol:(string list -> string option)
     -> ?extra_headers:(string * string) list
     -> ?on_refused:(Socket.Address.Inet.t -> Error.t -> unit)
