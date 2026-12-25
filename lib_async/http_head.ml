@@ -94,6 +94,7 @@ let write w { first_line; headers } =
   in
   match List.find lines ~f:(Fn.non is_clean) with
   | Some line -> Error (sprintf "a control character in %S" line)
+  | None when Writer.is_closed w -> Error "the writer is closed"
   | None ->
     List.iter lines ~f:(fun line ->
       Writer.write w line;

@@ -561,11 +561,15 @@ module Server = struct
 
   (* A refused request is answered, not dropped: a client learns why. *)
   let refuse w ~status ?(headers = []) error =
-    write_response
-      w
-      ~status
-      ~headers:(headers @ [ "Content-Length", "0"; "Connection", "close" ]);
-    Writer.flushed w >>| fun () -> Error error
+    if Writer.is_closed w
+    then return (Error error)
+    else (
+      write_response
+        w
+        ~status
+        ~headers:(headers @ [ "Content-Length", "0"; "Connection", "close" ]);
+      (* The client may be gone, and what it does not take is never flushed. *)
+      Writer.flushed_or_failed_unit w >>| fun () -> Error error)
   ;;
 
   let bad_request w why = refuse w ~status:"400 Bad Request" (Error.of_string why)

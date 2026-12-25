@@ -334,6 +334,33 @@ let bad_heads () =
   >>= fun () -> Tcp.Server.close server
 ;;
 
+(* A client that is gone before it is refused. The write of the refusal fails, and a
+   writer that has failed is never flushed: [accept] used to wait for that. *)
+let nobody_to_refuse () =
+  let accept_after what prepare =
+    Unix.pipe (Info.of_string "request")
+    >>= fun (`Reader request, `Writer to_server) ->
+    Unix.pipe (Info.of_string "answer")
+    >>= fun (`Reader from_server, `Writer answer) ->
+    let r = Reader.create request
+    and w = Writer.create ~raise_when_consumer_leaves:false answer in
+    prepare ~to_server:(Writer.create to_server) ~from_server w
+    >>= fun () ->
+    within what (Fastws_async.Server.accept r w payload text)
+    >>| fun result -> check bool what true (Or_error.is_error result)
+  in
+  accept_after "after a bad request" (fun ~to_server ~from_server _ ->
+    Writer.write to_server "junk\r\n\r\n";
+    Fd.close from_server)
+  >>= fun () ->
+  accept_after "without a request" (fun ~to_server ~from_server _ ->
+    Writer.close to_server >>= fun () -> Fd.close from_server)
+  >>= fun () ->
+  accept_after "with its writer closed" (fun ~to_server ~from_server:_ w ->
+    Writer.write to_server "junk\r\n\r\n";
+    Writer.close w)
+;;
+
 (* A server whose every byte the test chooses. [answer] gets the 101 this client
    expects; the deferred is what the client sent after its request, up to its
    end of file. *)
@@ -462,6 +489,7 @@ let () =
            ; test_case "pong is unmasked" `Quick pong_is_unmasked
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
            ; test_case "bad heads" `Quick bad_heads
+           ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer

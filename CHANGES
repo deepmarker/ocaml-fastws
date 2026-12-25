@@ -22,6 +22,7 @@ Fixed:
 - A connection attempt that timed out on an unanswered handshake kept its
   socket. One that succeeded late kept its connection.
 - A refused handshake could raise past the caller.
+- `Server.accept` never returned when it refused a client that was already gone.
 - A few hundred kilobytes of compressed data could fill the memory, even on a
   connection where compression was not negotiated.
 - `permessage-deflate`: an empty message, repeated, broke the compression
