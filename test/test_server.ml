@@ -453,6 +453,24 @@ let empty_elements () =
     ~f:(fun value -> takes_compression value >>| check bool (sprintf "%S" value) true)
 ;;
 
+(* The peer accepts the TCP connection and says nothing, not even for TLS. *)
+let timeout_of_any_step () =
+  Tcp.Server.create
+    ~on_handler_error:`Raise
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    (fun _ r _ -> Reader.contents r |> Deferred.ignore_m)
+  >>= fun server ->
+  let timeout = Time_ns.Span.of_int_ms 50 in
+  Deferred.List.iter ~how:`Sequential [ "ws"; "wss" ] ~f:(fun scheme ->
+    let uri = Uri.with_scheme (url server "/") (Some scheme) in
+    Fastws_async.connect_or_result ~timeout payload text uri
+    >>| function
+    | Error `Timeout -> ()
+    | Error e -> failf "%s: %s" scheme (Error.to_string_hum (Fastws_async.Raw.to_error e))
+    | Ok _ -> failf "%s: connected" scheme)
+  >>= fun () -> Tcp.Server.close server
+;;
+
 let host_header () =
   let host_for uri =
     Unix.pipe (Info.of_string "answer")
@@ -536,6 +554,7 @@ let () =
            ; test_case "compression offered with a limit" `Quick limited_offer
            ; test_case "empty elements in a list" `Quick empty_elements
            ; test_case "the Host header" `Quick host_header
+           ; test_case "a timeout at any step" `Quick timeout_of_any_step
            ] )
        ]);
   never_returns (Scheduler.go ())

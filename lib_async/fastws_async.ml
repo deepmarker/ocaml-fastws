@@ -828,31 +828,60 @@ let connect_or_result
       to_frame
       url
   =
-  Async_uri.Chunked.connect ?timeout url
-  >>= fun { s; tls; r; w } ->
-  Monitor.try_with ~extract_exn:true (fun () ->
-    connect
-      ~transport:{ socket = s; tls }
-      ?timeout
-      ?on_pong
-      ?on_close
-      ?extra_headers
-      ?extensions
-      ?protocols
-      ?monitor
-      ?hb
-      ?max_idle
-      ?src
-      url
-      r
-      w
-      of_frame
-      to_frame)
-  >>= function
-  | Error exn ->
-    Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
-    >>= fun () -> raise exn
-  | Ok x -> return x
+  let started = Time_ns.now () in
+  (* What the handshake has left once the socket is open. *)
+  let left timeout = Time_ns.(Span.( - ) timeout (diff (now ()) started)) in
+  let handshake ({ s; tls; r; w } : Async_uri.Chunked.t) =
+    let timeout = Option.map timeout ~f:left in
+    match timeout with
+    | Some timeout when Time_ns.Span.( <= ) timeout Time_ns.Span.zero ->
+      Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
+      >>| fun () -> Error `Timeout
+    | _ ->
+      Monitor.try_with ~extract_exn:true (fun () ->
+        connect
+          ~transport:{ socket = s; tls }
+          ?timeout
+          ?on_pong
+          ?on_close
+          ?extra_headers
+          ?extensions
+          ?protocols
+          ?monitor
+          ?hb
+          ?max_idle
+          ?src
+          url
+          r
+          w
+          of_frame
+          to_frame)
+      >>= (function
+       | Error exn ->
+         Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
+         >>= fun () -> raise exn
+       | Ok x -> return x)
+  in
+  let attempt =
+    Monitor.try_with ~extract_exn:true (fun () ->
+      Async_uri.Chunked.connect ?timeout url >>= handshake)
+  in
+  let result =
+    match timeout with
+    | None -> attempt >>| fun result -> `Result result
+    | Some timeout -> Clock_ns.with_timeout timeout attempt
+  in
+  result
+  >>| function
+  | `Result (Ok result) -> result
+  | `Result (Error exn) -> raise exn
+  | `Timeout ->
+    (* The TCP and the TLS connections each have [timeout] too, and the attempt may
+       still succeed: nobody is there to close that connection. *)
+    upon attempt (function
+      | Ok (Ok conn) -> close conn
+      | Ok (Error _) | Error _ -> ());
+    Error `Timeout
 ;;
 
 let connect_or_error
@@ -870,37 +899,24 @@ let connect_or_error
       to_frame
       url
   =
-  let attempt =
-    Monitor.try_with ~extract_exn:true (fun () ->
-      connect_or_result
-        ?src
-        ?timeout
-        ?on_pong
-        ?on_close
-        ?extra_headers
-        ?extensions
-        ?protocols
-        ?monitor
-        ?hb
-        ?max_idle
-        of_frame
-        to_frame
-        url)
-    >>| function
-    | Error exn -> Or_error.of_exn exn
-    | Ok result -> Result.map_error result ~f:to_error
-  in
-  match timeout with
-  | None -> attempt
-  | Some timeout ->
-    Clock_ns.with_timeout timeout attempt
-    >>| (function
-     | `Result result -> result
-     | `Timeout ->
-       (* Each step has its own deadline, so that this one can pass while the
-          attempt still succeeds: nobody is there to close that connection. *)
-       upon attempt (Result.iter ~f:close);
-       Or_error.error_string "timeout")
+  Monitor.try_with ~extract_exn:true (fun () ->
+    connect_or_result
+      ?src
+      ?timeout
+      ?on_pong
+      ?on_close
+      ?extra_headers
+      ?extensions
+      ?protocols
+      ?monitor
+      ?hb
+      ?max_idle
+      of_frame
+      to_frame
+      url)
+  >>| function
+  | Error exn -> Or_error.of_exn exn
+  | Ok result -> Result.map_error result ~f:to_error
 ;;
 
 module Raw = Fastws_async_raw

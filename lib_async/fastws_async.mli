@@ -149,7 +149,7 @@ val to_frame_s : string -> Frame.t
 
 (** As {!connect_or_error}, but the failure stays a value the caller can read:
     a worker that paces its dials per IP reads a venue's 429 or 418 from it.
-    [timeout] bounds the TCP and TLS connect, and then the handshake. *)
+    [timeout] bounds the whole, and is [`Timeout] whatever step it ends. *)
 val connect_or_result
   :  ?src:Logs.src
   -> ?timeout:Time_ns.Span.t

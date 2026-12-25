@@ -15,7 +15,7 @@ type err =
   ]
 
 let to_error : err -> Error.t = function
-  | `Timeout -> Error.of_string "websocket handshake timed out"
+  | `Timeout -> Error.of_string "websocket connection timed out"
   | `Invalid_response r ->
     Error.createf
       "websocket handshake refused: HTTP %d %s"

@@ -7,8 +7,8 @@ Behaviour to watch when upgrading:
   a subprotocol or an extension that was not offered.
 - A message over 100 MiB fails the connection, counting all its fragments and
   once decompressed. Only the length of a single frame used to be limited.
-- `connect_or_result ?timeout` bounds the handshake too, not only the TCP and TLS
-  connection.
+- `connect_or_result ?timeout` bounds the whole attempt, and gives `` `Timeout ``.
+  The TCP and the TLS connection had that long each, and raised.
 - `Server.accept` and `Server.serve` require one `Host` header.
 - **Breaking:** `Fastws_async.Raw.connect` also returns the compression agreed on,
   and its `?timeout` is a `Time_ns.Span.t`.
