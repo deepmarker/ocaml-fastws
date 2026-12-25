@@ -271,7 +271,7 @@ let compress deflate (frame : Frame.t) =
    own. *)
 let close_timeout = Time_ns.Span.of_int_sec 5
 
-let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 () =
+let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 ~socket_writer () =
   let to_frame =
     match deflate with
     | None -> to_frame
@@ -290,7 +290,12 @@ let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 () =
     Pipe.write_without_pushback_if_open w2 close;
     Pipe.closed w2
   in
-  let too_late = Pipe.closed from_user >>= fun () -> Clock_ns.after close_timeout in
+  let too_late =
+    Pipe.closed from_user
+    >>= fun () ->
+    Clock_ns.after close_timeout
+    >>= fun () -> Writer.close ~force_close:Deferred.unit socket_writer
+  in
   Deferred.any_unit [ closing_handshake; too_late ]
 ;;
 
@@ -330,6 +335,7 @@ let after_init
       ?on_close
       ?monitor
       src
+      ~socket_writer
       (incoming, w2)
       of_frame
       to_frame
@@ -340,7 +346,7 @@ let after_init
   let r, to_user = Pipe.create () in
   let from_user, w = Pipe.create () in
   let reading = read_loop { src; monitor; st; of_frame; w2; to_user } ~incoming ~w in
-  let writing = write_loop st to_frame ?deflate ~from_user ~w2 in
+  let writing = write_loop st to_frame ?deflate ~from_user ~w2 ~socket_writer in
   (Monitor.try_with ~extract_exn:true writing
    >>> fun result ->
    Result.iter_error result ~f:(report src monitor "cannot send a message");
@@ -398,6 +404,7 @@ let connect
     ?on_close
     ?monitor
     src
+    ~socket_writer:w
     (incoming, w2)
     of_frame
     to_frame
@@ -441,6 +448,7 @@ let of_initialized
     ?on_close
     ?monitor
     src
+    ~socket_writer:w
     (of_initialized ?monitor ?deflate ~max_message_size:max `Server src r w)
     of_frame
     to_frame

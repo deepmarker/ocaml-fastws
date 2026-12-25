@@ -321,9 +321,12 @@ let mk_w2 ?monitor ~mask src w r =
          whole process. *)
       Pipe.close_read r
   in
+  let too_late = Pipe.closed r >>= fun () -> Clock_ns.after drain_timeout in
   (* Writer guaranteed to be closed after this. *)
   Monitor.protect
-    ~finally:(fun () -> Writer.close w)
+    ~finally:(fun () ->
+      Pipe.close_read r;
+      Writer.close ~force_close:too_late w)
     (fun () ->
        Deferred.any_unit
          [ Writer.close_started w
@@ -332,7 +335,7 @@ let mk_w2 ?monitor ~mask src w r =
          ; (Monitor.detach_and_get_next_error (Writer.monitor w)
             >>| fun exn -> Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn))
          ; Pipe.iter' ~continue_on_error:false ~flushed:(Consumer consumer) r ~f:on_msg
-         ; (Pipe.closed r >>= fun () -> Clock_ns.after drain_timeout)
+         ; too_late
          ])
 ;;
 

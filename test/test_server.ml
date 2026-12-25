@@ -792,6 +792,21 @@ let verdict_is_kept () =
   Tcp.Server.close server
 ;;
 
+(* Five seconds in all, though there are two limits on the way: the peer's answer
+   to our Close frame, and what is left to write. *)
+let peer_reads_nothing () =
+  raw_server ~read:(fun _ -> Deferred.never ()) (fun w answer -> Writer.write w answer)
+  >>= fun (server, _) ->
+  connect server
+  >>| ok_exn
+  >>= fun conn ->
+  let { Fastws_async.socket; _ } = Option.value_exn (Fastws_async.transport conn) in
+  Pipe.write_without_pushback (Fastws_async.w conn) (String.make 30_000_000 'x');
+  Fastws_async.close conn;
+  within ~sec:7 "the end of the socket" (Fd.close_finished (Socket.fd socket))
+  >>= fun () -> Tcp.Server.close server
+;;
+
 (* Over two pipes, as with [Async_uri.listen_ssl], the end of the writer does not
    end the reader. A peer that keeps its side open kept ours, for ever. *)
 let separate_reader () =
@@ -858,6 +873,11 @@ let () =
                "closing both flushes, and ends without the peer's Close"
                `Quick
                (close_flushes Fastws_async.close)
+           ; test_case
+               ~timeout:(Time_float.Span.of_int_sec 10)
+               "closing a peer that reads nothing"
+               `Quick
+               peer_reads_nothing
            ; test_case
                "unread messages, then a Close"
                `Quick
