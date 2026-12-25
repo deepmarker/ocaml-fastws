@@ -132,7 +132,11 @@ module Frame : sig
     val pongf : ('a, Format.formatter, unit, t) format4 -> 'a
     val textf : ('a, Format.formatter, unit, t) format4 -> 'a
     val binaryf : ('a, Format.formatter, unit, t) format4 -> 'a
+
+    (** The reason, here and in {!closef}, is cut to the 123 bytes that a control
+        frame has for it. *)
     val close : ?status:Status.t * string option -> unit -> t
+
     val closef : ?status:Status.t -> ('a, Format.formatter, unit, t) format4 -> 'a
   end
 end

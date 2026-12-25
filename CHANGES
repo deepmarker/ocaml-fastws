@@ -42,6 +42,7 @@ Fixed:
 - A pong of eight bytes that did not answer one of our pings could raise, or
   report a round trip of centuries.
 - Messages received before the peer's Close frame, and not yet read, were lost.
+- The reason of a Close frame that we send is cut to the 123 bytes it can have.
 - An exception raised by the function that makes a frame went to whoever had made
   the connection. It goes to `?monitor`, as for the function that takes one.
 - `permessage-deflate`: an empty message, repeated, broke the compression

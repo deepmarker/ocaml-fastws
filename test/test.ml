@@ -109,8 +109,25 @@ let check_close expected_code expected_reason payload =
     check string "reason" expected_reason reason
 ;;
 
+(* What does not fit in a control frame is left out, by whole characters. *)
+let long_reasons () =
+  let check_reason what expected reason =
+    let frame = Frame.String.close ~status:(Status.NormalClosure, Some reason) () in
+    let same = Frame.String.closef "%s" reason in
+    check string what same.payload frame.payload;
+    check int (what ^ ": length") (String.length frame.payload) frame.header.length;
+    check_close (Some 1000) expected frame.payload
+  in
+  let a n = String.make n 'a' in
+  check_reason "as long as it can be" (a 123) (a 123);
+  check_reason "one byte more" (a 123) (a 124);
+  check_reason "a character that just fits" (a 121 ^ "\xc3\xa9") (a 121 ^ "\xc3\xa9b");
+  check_reason "a character across the limit" (a 121) (a 121 ^ "\xe2\x82\xac")
+;;
+
 let close_frames =
-  [ test_case "empty" `Quick (fun () -> check_close None "" "")
+  [ test_case "long reasons" `Quick long_reasons
+  ; test_case "empty" `Quick (fun () -> check_close None "" "")
   ; test_case "standard code and reason" `Quick (fun () ->
       check_close (Some 1000) "done" (close_payload 1000 "done"))
   ; test_case "private code is preserved" `Quick (fun () ->

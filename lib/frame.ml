@@ -116,24 +116,26 @@ module String = struct
   let textf fmt = createf Text fmt
   let binaryf fmt = createf Binary fmt
 
-  let kclose status msg =
-    let msglen = String.length msg in
-    let payload = Bytes.create (2 + msglen) in
-    Bytes.set_int16_be payload 0 (Status.to_int status);
-    Bytes.blit_string msg 0 payload 2 msglen;
-    let payload = Bytes.unsafe_to_string payload in
-    { header = Header.create ~length:(2 + msglen) Close; payload }
+  (* A control frame carries 125 bytes at most (RFC 6455, section 5.5), of which two
+     are the status. A longer reason is cut, between two characters. *)
+  let max_reason = 123
+
+  let cut_reason reason =
+    let is_inside at = Char.code reason.[at] land 0xc0 = 0x80 in
+    let rec cut at = if at > 0 && is_inside at then cut (at - 1) else at in
+    if String.length reason <= max_reason
+    then reason
+    else String.sub reason 0 (cut max_reason)
+  ;;
+
+  let kclose status reason =
+    create ~payload:(Status.to_string status ^ cut_reason reason) Close
   ;;
 
   let close ?status () =
     match status with
     | None -> create Close
-    | Some (st, None) ->
-      let payload = Status.to_string st in
-      create ~payload Close
-    | Some (st, Some payload) ->
-      let payload = Status.to_string st ^ payload in
-      create ~payload Close
+    | Some (status, reason) -> kclose status (Option.value reason ~default:"")
   ;;
 
   let closef ?(status = Status.NormalClosure) fmt = Format.kasprintf (kclose status) fmt

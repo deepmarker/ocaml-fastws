@@ -29,7 +29,8 @@ type transport =
 
     {b Closing either pipe closes the connection.} What was written before is
     sent, then a Close frame, and the socket is closed once the peer has
-    answered with its own, or five seconds later.
+    answered with its own, or five seconds later. Over TLS, {!Async_uri} has as
+    long again to send what a peer that has stopped reading left behind.
 
     {b When the connection ends, for whatever reason, both pipes close.} What
     the peer had sent before can still be read from {!r}.
