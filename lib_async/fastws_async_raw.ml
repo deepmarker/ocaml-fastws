@@ -177,12 +177,24 @@ let check_answer src ~nonce ~offers ~protocols (r : Response.t) =
     Error (`Invalid_response r)
 ;;
 
-(* The host of the URL, without the port when it is the scheme's own. *)
+(* The host of the URL, with the port unless it is the scheme's own (RFC 6455,
+   section 4.1). An IPv6 address has colons too, and is written in brackets. *)
 let host_header url =
-  match Uri.host url, Uri.port url with
-  | Some h, Some p -> [ "Host", h ^ ":" ^ Int.to_string p ]
-  | Some h, None -> [ "Host", h ]
-  | None, _ -> []
+  let is_default port =
+    match Uri.scheme url with
+    | Some ("ws" | "http") -> port = 80
+    | Some ("wss" | "https") -> port = 443
+    | Some _ | None -> false
+  in
+  let port =
+    match Uri.port url with
+    | Some port when not (is_default port) -> ":" ^ Int.to_string port
+    | Some _ | None -> ""
+  in
+  match Uri.host url with
+  | None -> []
+  | Some host when String.mem host ':' -> [ "Host", sprintf "[%s]%s" host port ]
+  | Some host -> [ "Host", host ^ port ]
 ;;
 
 let handshake

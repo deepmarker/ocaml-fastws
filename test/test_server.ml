@@ -453,6 +453,35 @@ let empty_elements () =
     ~f:(fun value -> takes_compression value >>| check bool (sprintf "%S" value) true)
 ;;
 
+let host_header () =
+  let host_for uri =
+    Unix.pipe (Info.of_string "answer")
+    >>= fun (`Reader answer, `Writer _) ->
+    Unix.pipe (Info.of_string "request")
+    >>= fun (`Reader request, `Writer to_server) ->
+    let r = Async_uri.Chunk_reader.of_reader (Reader.create answer) in
+    let timeout = Time_ns.Span.of_int_ms 10 in
+    Fastws_async.connect ~timeout uri r (Writer.create to_server) payload text
+    |> Deferred.ignore_m
+    |> don't_wait_for;
+    Reader.contents (Reader.create request)
+    >>| fun head ->
+    String.split_lines head |> List.find_map ~f:(String.chop_prefix ~prefix:"Host: ")
+  in
+  Deferred.List.iter
+    ~how:`Sequential
+    [ "ws://x.example/", "x.example"
+    ; "ws://x.example:8080/", "x.example:8080"
+    ; "ws://x.example:80/", "x.example"
+    ; "wss://x.example:443/", "x.example"
+    ; "wss://x.example:80/", "x.example:80"
+    ; "ws://[::1]/", "[::1]"
+    ; "ws://[::1]:8080/", "[::1]:8080"
+    ]
+    ~f:(fun (uri, expected) ->
+      host_for (Uri.of_string uri) >>| check (option string) uri (Some expected))
+;;
+
 (* What a client may get instead of an answer. All are errors, none raises, and
    none leaves its socket behind. *)
 let bad_answers () =
@@ -506,6 +535,7 @@ let () =
            ; test_case "bad answers" `Quick bad_answers
            ; test_case "compression offered with a limit" `Quick limited_offer
            ; test_case "empty elements in a list" `Quick empty_elements
+           ; test_case "the Host header" `Quick host_header
            ] )
        ]);
   never_returns (Scheduler.go ())
