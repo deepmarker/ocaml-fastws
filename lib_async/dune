@@ -12,6 +12,7 @@
   base64
   fastws
   core
+  core_unix
   async
   logs-async
   async-uri

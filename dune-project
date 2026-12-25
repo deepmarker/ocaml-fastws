@@ -40,9 +40,9 @@
   camlzip
   uri-sexp
   core
+  core_unix
   async
   logs-async
- 
   async-uri
   ppx_jane
   (alcotest :with-test)

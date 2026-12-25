@@ -250,7 +250,8 @@ module Server : sig
 
   (** Read the client's upgrade request from [r], check it, and answer on [w]:
       101 and the connection on success; 426 (with the supported version) for
-      a [Sec-WebSocket-Version] other than 13; 400 for anything else that is not an upgrade request.
+      a [Sec-WebSocket-Version] other than 13; 408 when the request is not
+      complete after [handshake_timeout], 10 s by default; 400 for anything else that is not an upgrade request.
       The request head is bounded (16 KiB).
 
       [protocol] picks one of the subprotocols the client offered, in the
@@ -259,6 +260,7 @@ module Server : sig
       common ones, above. *)
   val accept
     :  ?src:Logs.src
+    -> ?handshake_timeout:Time_ns.Span.t
     -> ?max_message_size:int
     -> ?on_pong:(Time_ns.t option -> unit)
     -> ?on_close:(Close_frame.t -> unit)
@@ -276,9 +278,15 @@ module Server : sig
   (** A TCP server that runs [handler] on each accepted WebSocket connection
       and closes the connection when it returns, after sending what [handler]
       had written. Requests refused by {!accept} are answered and reported to
-      [on_refused]. *)
+      [on_refused].
+
+      [max_connections] are served at a time and the others wait. The default is
+      three quarters of the process's limit on open files, and 10 000 at most:
+      accepting a connection with no file left takes the server down. *)
   val serve
     :  ?src:Logs.src
+    -> ?max_connections:int
+    -> ?handshake_timeout:Time_ns.Span.t
     -> ?max_message_size:int
     -> ?on_pong:(Time_ns.t option -> unit)
     -> ?on_close:(Close_frame.t -> unit)

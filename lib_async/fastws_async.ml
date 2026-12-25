@@ -469,6 +469,7 @@ module Server = struct
      upgrade request is a few hundred bytes, and a peer that sends more is not
      a WebSocket client. *)
   let max_head_bytes = 16 * 1024
+  let default_handshake_timeout = Time_ns.Span.of_int_sec 10
 
   (* An answer is all the application's, except for what it repeats of the
      request, which [Http_head] has checked. *)
@@ -559,6 +560,7 @@ module Server = struct
 
   let accept
         ?(src = default_log)
+        ?(handshake_timeout = default_handshake_timeout)
         ?max_message_size
         ?on_pong
         ?on_close
@@ -588,10 +590,16 @@ module Server = struct
         of_frame
         to_frame
     in
-    Http_head.read ~max_bytes:max_head_bytes r
+    let head = Http_head.read ~max_bytes:max_head_bytes r in
+    Clock_ns.with_timeout handshake_timeout head
     >>= function
-    | Error why -> bad_request w ("request head: " ^ why)
-    | Ok head ->
+    | `Timeout ->
+      refuse
+        w
+        ~status:"408 Request Timeout"
+        (Error.of_string "no complete request in time")
+    | `Result (Error why) -> bad_request w ("request head: " ^ why)
+    | `Result (Ok head) ->
       (match check_request head with
        | Error (`Bad why) -> bad_request w why
        | Error `Version ->
@@ -605,12 +613,22 @@ module Server = struct
          |> Deferred.Or_error.return)
   ;;
 
+  (* Accepting one connection more than the process may have open files raises,
+     and takes the server down: a quarter is left for everything else. *)
+  let default_max_connections () =
+    match Core_unix.RLimit.(get num_file_descriptors).cur with
+    | Infinity -> 10_000
+    | Limit files -> Int64.to_int_trunc files * 3 / 4 |> Int.clamp_exn ~min:1 ~max:10_000
+  ;;
+
   (* One handler per connection. When it returns the connection is closed, and
      only then its socket, by the TCP server: closing the socket under it would
      lose the last messages and the Close frame. A request that is not a
      WebSocket upgrade is answered and closed without reaching the handler. *)
   let serve
         ?(src = default_log)
+        ?(max_connections = default_max_connections ())
+        ?handshake_timeout
         ?max_message_size
         ?on_pong
         ?on_close
@@ -630,9 +648,10 @@ module Server = struct
         m "%s: handler raised: %a" (Socket.Address.Inet.to_string addr) Exn.pp exn)
     in
     let on_handler_error = `Call on_handler_error in
-    Tcp.Server.create ~on_handler_error where (fun addr r w ->
+    Tcp.Server.create ~max_connections ~on_handler_error where (fun addr r w ->
       accept
         ~src
+        ?handshake_timeout
         ?max_message_size
         ?on_pong
         ?on_close

@@ -361,6 +361,20 @@ let nobody_to_refuse () =
     Writer.close w)
 ;;
 
+let slow_handshake () =
+  Fastws_async.Server.serve
+    ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    payload
+    text
+    (fun _ _ _ -> Deferred.unit)
+  >>= fun server ->
+  within "the refusal" (status server "GET / HTTP/1.1\r\nHost:")
+  >>= fun line ->
+  check string "told so" "HTTP/1.1 408 Request Timeout" line;
+  Tcp.Server.close server
+;;
+
 (* A server whose every byte the test chooses. [answer] gets the 101 this client
    expects; the deferred is what the client sent after its request, up to its
    end of file. *)
@@ -846,6 +860,7 @@ let () =
            ; test_case "read error ends the pipe" `Quick read_error_ends_the_pipe
            ; test_case "bad heads" `Quick bad_heads
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
+           ; test_case "slow handshake" `Quick slow_handshake
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
            ; test_case "a verdict is kept" `Quick verdict_is_kept
            ; test_case "a Close the user writes" `Quick user_writes_a_close
