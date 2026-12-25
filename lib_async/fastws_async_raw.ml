@@ -36,24 +36,31 @@ let merge_headers h1 h2 =
   Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
 ;;
 
-let parse_extension_value s =
-  (* Parse: extension-name [; param=value]* *)
-  match String.lsplit2 s ~on:';' with
-  | None -> String.strip s, []
-  | Some (name, params) ->
-    let parse_param p =
-      match String.lsplit2 (String.strip p) ~on:'=' with
-      | None -> String.strip p, None
-      | Some (k, v) -> String.strip k, Some (String.strip v)
-    in
-    let params = String.split params ~on:';' |> List.map ~f:parse_param in
-    String.strip name, params
+(* The elements of a list. A sender must not leave one empty, but a receiver passes
+   over those that are (RFC 9110, section 5.6.1). *)
+let elements ~on s =
+  String.split s ~on
+  |> List.map ~f:String.strip
+  |> List.filter ~f:(Fn.non String.is_empty)
+;;
+
+let parse_param p =
+  match String.lsplit2 p ~on:'=' with
+  | None -> p, None
+  | Some (k, v) -> String.strip k, Some (String.strip v)
+;;
+
+(* extension-name [; param=value]* *)
+let parse_extension s =
+  match elements s ~on:';' with
+  | [] -> None
+  | name :: params -> Some (name, List.map params ~f:parse_param)
 ;;
 
 let get_extensions (headers : Headers.t) =
   Headers.get_multi headers "sec-websocket-extensions"
-  |> List.concat_map ~f:(String.split ~on:',')
-  |> List.map ~f:parse_extension_value
+  |> List.concat_map ~f:(elements ~on:',')
+  |> List.filter_map ~f:parse_extension
 ;;
 
 let set_extensions exts =
@@ -77,9 +84,7 @@ let set_extensions exts =
 ;;
 
 let tokens headers name =
-  Headers.get_multi headers name
-  |> List.concat_map ~f:(String.split ~on:',')
-  |> List.map ~f:String.strip
+  Headers.get_multi headers name |> List.concat_map ~f:(elements ~on:',')
 ;;
 
 let has_token headers name token =

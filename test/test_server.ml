@@ -417,34 +417,44 @@ let split_answer () =
   Tcp.Server.close server
 ;;
 
-(* What a client may get instead of an answer. All are errors, none raises, and
-   none leaves its socket behind. *)
+(* Whether a client takes this answer to its offer of compression. *)
+let takes_compression ?extensions value =
+  raw_server (fun w answer ->
+    Writer.write
+      w
+      (String.chop_suffix_exn answer ~suffix:"\r\n"
+       ^ sprintf "Sec-WebSocket-Extensions: %s\r\n\r\n" value))
+  >>= fun (server, _) ->
+  Fastws_async.connect_or_error ?extensions payload text (url server "/")
+  >>= fun result ->
+  Result.iter result ~f:Fastws_async.close;
+  Tcp.Server.close server >>| fun () -> Or_error.is_ok result
+;;
+
 (* The offer that counts is the one on the wire. *)
 let limited_offer () =
   let extensions = [ "permessage-deflate", None; "server_max_window_bits", Some "10" ] in
-  let check_answer (params, expected) =
-    raw_server (fun w answer ->
-      Writer.write
-        w
-        (String.chop_suffix_exn answer ~suffix:"\r\n"
-         ^ sprintf "Sec-WebSocket-Extensions: permessage-deflate%s\r\n\r\n" params))
-    >>= fun (server, _) ->
-    Fastws_async.connect_or_error ~extensions payload text (url server "/")
-    >>= fun result ->
-    Result.iter result ~f:Fastws_async.close;
-    check bool ("answer" ^ params) expected (Or_error.is_ok result);
-    Tcp.Server.close server
-  in
   Deferred.List.iter
     ~how:`Sequential
-    [ "; server_max_window_bits=9", true
-    ; "; server_max_window_bits=10", true
-    ; "; server_max_window_bits=12", false
-    ; "", false
+    [ "permessage-deflate; server_max_window_bits=9", true
+    ; "permessage-deflate; server_max_window_bits=10", true
+    ; "permessage-deflate; server_max_window_bits=12", false
+    ; "permessage-deflate", false
     ]
-    ~f:check_answer
+    ~f:(fun (value, expected) ->
+      takes_compression ~extensions value >>| check bool value expected)
 ;;
 
+(* A sender that puts its lists together from parts leaves some empty. *)
+let empty_elements () =
+  Deferred.List.iter
+    ~how:`Sequential
+    [ "permessage-deflate;"; "permessage-deflate,"; ", permessage-deflate ; "; "" ]
+    ~f:(fun value -> takes_compression value >>| check bool (sprintf "%S" value) true)
+;;
+
+(* What a client may get instead of an answer. All are errors, none raises, and
+   none leaves its socket behind. *)
 let bad_answers () =
   let timeout = Time_ns.Span.of_int_ms 200 in
   Deferred.List.iter
@@ -495,6 +505,7 @@ let () =
          , [ test_case "answer in two pieces" `Quick split_answer
            ; test_case "bad answers" `Quick bad_answers
            ; test_case "compression offered with a limit" `Quick limited_offer
+           ; test_case "empty elements in a list" `Quick empty_elements
            ] )
        ]);
   never_returns (Scheduler.go ())
