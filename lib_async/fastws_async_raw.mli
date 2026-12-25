@@ -6,7 +6,6 @@
 open Core
 open Async
 open Httpun
-open Fastws
 
 type err =
   [ `Connection_error of Client_connection.error
@@ -17,26 +16,19 @@ type err =
 val to_error : err -> Error.t
 val to_or_error : ('a, err) Deferred.Result.t -> 'a Deferred.Or_error.t
 
-(** What the peer sent, up to the first breach of the protocol, after which the
-    pipe is closed. *)
-type incoming = (Frame.t, Decoder.violation) Result.t Pipe.Reader.t
-
-(** [timeout] is how long the server has to answer the handshake. The
-    compression returned is the one agreed on. *)
+(** The client's side of the opening handshake (RFC 6455, section 4.1), which the
+    server has [timeout] to answer. The result is the compression agreed on, if
+    any. On an error the reader and the writer are closed. *)
 val connect
   :  ?extra_headers:Headers.t
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?timeout:Time_ns.Span.t
-  -> ?monitor:Monitor.t
-  -> max_message_size:int
   -> Logs.src
   -> Uri.t
   -> Async_uri.Chunk_reader.t
   -> Writer.t
-  -> ( Permessage_deflate.t option * incoming * Frame.t Pipe.Writer.t
-       , err )
-       Deferred.Result.t
+  -> (Permessage_deflate.t option, err) Deferred.Result.t
 
 val get_extensions : Headers.t -> (string * (string * string option) list) list
 val set_extensions : (string * (string * string option) list) list -> Headers.t
@@ -49,17 +41,6 @@ val has_token : Headers.t -> string -> string -> bool
 
 (** The [Sec-WebSocket-Accept] a server answers to a [Sec-WebSocket-Key]. *)
 val accept_proof : string -> string
-
-(** The connection after the handshake, as the given role. *)
-val of_initialized
-  :  ?monitor:Monitor.t
-  -> ?deflate:Permessage_deflate.t
-  -> max_message_size:int
-  -> [ `Client | `Server ]
-  -> Logs.src
-  -> Async_uri.Chunk_reader.t
-  -> Writer.t
-  -> incoming * Frame.t Pipe.Writer.t
 
 (*---------------------------------------------------------------------------
    Copyright (c) 2020 DeepMarker

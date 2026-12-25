@@ -32,8 +32,6 @@ let to_error : err -> Error.t = function
 
 let to_or_error d = Deferred.Result.map_error d ~f:to_error
 
-type incoming = (Frame.t, Decoder.violation) Result.t Pipe.Reader.t
-
 let merge_headers h1 h2 =
   Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
 ;;
@@ -234,151 +232,7 @@ let handshake
        check_answer src ~nonce ~offers:(get_extensions headers) ~protocols r)
 ;;
 
-let write_frame ?next_key src w (frame : Frame.t) =
-  (* A server never masks (RFC 6455, section 5.1), whatever the frame carries:
-     one built from a frame the client sent may still hold its masking key. *)
-  let mask = Option.map next_key ~f:(fun next_key -> next_key ()) in
-  let length = String.length frame.payload in
-  let frame = { frame with header = { frame.header with mask; length } } in
-  Logs.debug ~src (fun m -> m "-> %a" Frame.pp frame);
-  if Option.is_some mask
-  then Writer.write_bytes w (Frame.to_bytes frame)
-  else (
-    (* As it is, the payload needs no copy other than the writer's. *)
-    Writer.write_bytes w (Header.to_bytes frame.header);
-    Writer.write w frame.payload)
-;;
-
-(* Decode chunks into [w] until the peer breaks the protocol, which is the last
-   thing [w] gets. Once [w] is closed what still comes in is dropped: the
-   reader goes on, so that the socket is closed by the writer, after the Close
-   frame, and not under it. *)
-let handle_chunk decoder w =
-  let deliver frame = Pipe.write_without_pushback_if_open w (Ok frame) in
-  fun buf ~pos ~len ->
-    if Pipe.is_closed w
-    then return `Continue
-    else (
-      match Decoder.feed decoder buf ~pos ~len ~f:deliver with
-      | Ok progress ->
-        Pipe.pushback w >>| fun () -> (progress :> _ Reader.handle_chunk_result)
-      | Error violation ->
-        Pipe.write_without_pushback_if_open w (Error violation);
-        Pipe.close w;
-        return `Continue)
-;;
-
-let mk_r2 src decoder r ~socket_writer w =
-  (* [handle_chunk] does not raise, but the read itself does when the
-     socket fails (a reset, an aborted connection), where a hang-up is a
-     plain end of file. Either ends the connection: the frame pipe closes
-     at once, as on end of file. Raising instead would leave the pipe open
-     ([close_on_exception:false]) until a write failed, and the user
-     would hear nothing of the dead connection until then. *)
-  let handle_chunk = handle_chunk decoder w in
-  let read () =
-    Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk |> Deferred.ignore_m
-  in
-  (* The reader is closed behind the writer, never before it. They may share the
-     socket, and a peer that ended its side right behind its Close frame may still
-     read ours: closing the socket would lose what is left to write. They may also
-     not share it, and then nothing else ends a read from a silent peer. *)
-  (Writer.close_finished socket_writer
-   >>> fun () -> don't_wait_for (Async_uri.Chunk_reader.close r));
-  Monitor.try_with ~rest:`Log read
-  >>| function
-  | Ok () -> ()
-  | Error exn -> Logs.debug ~src (fun m -> m "read failed: %a" Exn.pp exn)
-;;
-
-(* How long what is still queued when [w] is closed has to go out. A peer that
-   does not read must not keep the connection. *)
-let drain_timeout = Time_ns.Span.of_int_sec 5
-
-(* How much may wait for the socket before more frames are written. A frame that
-   is larger goes alone. *)
-let max_unsent = 64 * 1024
-
-let mk_w2 ?monitor ?next_key src w r =
-  let downstream_flushed () =
-    match Pipe.is_closed r with
-    | true -> return `Reader_closed (* Not sure if this is correct. *)
-    | false -> Deferred.any_unit Writer.[ flushed w; close_finished w ] >>| fun () -> `Ok
-  in
-  let consumer = Pipe.add_consumer r ~downstream_flushed in
-  (* Nothing goes out behind a Close frame, whoever sent it (RFC 6455, section
-     5.5.1). *)
-  let close_sent = ref false in
-  let write frame =
-    if Writer.is_open w && not !close_sent
-    then (
-      close_sent := Frame.is_close frame;
-      write_frame ?next_key src w frame)
-  in
-  let flush () =
-    Writer.flushed_or_failed_with_result w
-    >>| function
-    | Flushed _ts -> ()
-    | _ ->
-      (* The underlying writer failed to flush: the connection is dead.
-         Stop the write loop cleanly by closing the pipe reader, which lets
-         [Pipe.iter'] complete and triggers the [Writer.close w] finally.
-         Raising here would escape to the monitor in effect when
-         [Pipe.create_writer] was called (not [?monitor]) and take down the
-         whole process. *)
-      Pipe.close_read r
-  in
-  let rec on_msg q =
-    match Queue.dequeue q with
-    | None -> flush ()
-    | Some frame ->
-      write frame;
-      if Writer.bytes_to_write w < max_unsent
-      then on_msg q
-      else flush () >>= fun () -> on_msg q
-  in
-  let too_late = Pipe.closed r >>= fun () -> Clock_ns.after drain_timeout in
-  (* Will terminate if any of the following returns, and the writer is guaranteed
-     to be closed after it. *)
-  Monitor.protect
-    ~finally:(fun () ->
-      Pipe.close_read r;
-      Writer.close ~force_close:too_late w)
-    (fun () ->
-       Deferred.any_unit
-         [ Writer.close_started w
-         ; Writer.close_finished w
-         ; Writer.stopped_permanently w
-         ; (Monitor.detach_and_get_next_error (Writer.monitor w)
-            >>| fun exn -> Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn))
-         ; Pipe.iter' ~continue_on_error:false ~flushed:(Consumer consumer) r ~f:on_msg
-         ; too_late
-         ])
-;;
-
-let of_initialized ?monitor ?deflate ~max_message_size role src r w =
-  let decoder = Decoder.create ?deflate ~max_message_size role in
-  let next_key =
-    match role with
-    | `Client -> Some (masking_keys ())
-    | `Server -> None
-  in
-  ( Pipe.create_reader ~close_on_exception:false (mk_r2 src decoder r ~socket_writer:w)
-  , Pipe.create_writer (mk_w2 ?monitor ?next_key src w) )
-;;
-
-let connect
-      ?extra_headers
-      ?extensions
-      ?protocols
-      ?timeout
-      ?monitor
-      ~max_message_size
-      src
-      url
-      r
-      w
-  =
+let connect ?extra_headers ?extensions ?protocols ?timeout src url r w =
   let answer = handshake ?extra_headers ?extensions ?protocols src url r w in
   (match timeout with
    | None -> answer
@@ -387,15 +241,13 @@ let connect
      >>| (function
       | `Result answer -> answer
       | `Timeout -> Error `Timeout))
-  >>| function
-  | Error _ as res ->
+  >>| fun result ->
+  if Result.is_error result
+  then (
     (* Free resources! *)
     don't_wait_for (Async_uri.Chunk_reader.close r);
-    don't_wait_for (Writer.close w);
-    res
-  | Ok deflate ->
-    let r2, w2 = of_initialized ?monitor ?deflate ~max_message_size `Client src r w in
-    Ok (deflate, r2, w2)
+    don't_wait_for (Writer.close w));
+  result
 ;;
 
 (*---------------------------------------------------------------------------

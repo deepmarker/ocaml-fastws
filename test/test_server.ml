@@ -763,6 +763,69 @@ let on_close_failure () =
   >>= fun () -> within "its socket" ended >>= fun (_ : string) -> Tcp.Server.close server
 ;;
 
+(* A peer that sends pings and does not read the pongs costs no more than what may
+   wait for the socket, and gets an answer to the last one when it reads. *)
+let ping_flood () =
+  let count = 100_000 in
+  let ping i = sprintf "%0125d" i in
+  let reads = Ivar.create () in
+  raw_server
+    ~read:(fun r -> Ivar.read reads >>= fun () -> Reader.contents r)
+    (fun w answer ->
+       Writer.write w answer;
+       for i = 1 to count do
+         Writer.write w ("\x89\x7d" ^ ping i)
+       done;
+       Writer.write w "\x81\x04done")
+  >>= fun (server, ended) ->
+  Async_uri.Chunked.connect (url server "/")
+  >>= fun { r; w; _ } ->
+  Fastws_async.connect (url server "/") r w payload text
+  |> Fastws_async.Raw.to_or_error
+  >>| ok_exn
+  >>= fun conn ->
+  within "all the pings" (Pipe.read (Fastws_async.r conn))
+  >>= fun (_ : [ `Ok of string | `Eof ]) ->
+  check bool "little waits" true (Writer.bytes_to_write w < 70_000);
+  Ivar.fill_exn reads ();
+  Writer.flushed w
+  >>= fun () ->
+  Writer.close w
+  >>= fun () ->
+  within "the pongs" ended
+  >>= fun bytes ->
+  let size = 6 + 125 in
+  let last = String.suffix bytes size in
+  let pong = Bytes.of_string (String.drop_prefix last 6) in
+  Fastws.Mask.apply (String.sub last ~pos:2 ~len:4) ~offset:0 pong ~pos:0 ~len:125;
+  check string "the last ping is answered" (ping count) (Bytes.to_string pong);
+  check bool "the others not all" true (String.length bytes < count * size);
+  Tcp.Server.close server
+;;
+
+(* What a function given starts, and fails later, is the business of whoever made
+   the connection, which goes on. *)
+let late_failure () =
+  raw_server (fun w answer -> Writer.write w (answer ^ "\x8a\x00"))
+  >>= fun (server, _) ->
+  let monitor = Monitor.create () in
+  let error = Monitor.detach_and_get_next_error monitor in
+  let on_pong _ =
+    Clock_ns.after (Time_ns.Span.of_int_ms 5) >>> fun () -> failwith "later"
+  in
+  Scheduler.within' ~monitor (fun () ->
+    Fastws_async.connect_or_error ~on_pong payload text (url server "/"))
+  >>| ok_exn
+  >>= fun conn ->
+  within "the monitor" error
+  >>= fun (_ : exn) ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>= fun () ->
+  check bool "the connection goes on" false (Pipe.is_closed (Fastws_async.r conn));
+  Fastws_async.close conn;
+  Tcp.Server.close server
+;;
+
 let handler_says_goodbye () =
   Fastws_async.Server.serve
     Tcp.Where_to_listen.of_port_chosen_by_os
@@ -900,13 +963,13 @@ let peer_reads_nothing () =
   >>= fun () -> Tcp.Server.close server
 ;;
 
-(* Over two pipes, as with [Async_uri.listen_ssl], the end of the writer does not
-   end the reader. A peer that keeps its side open kept ours, for ever. *)
-let separate_reader () =
+(* A server's connection over two pipes, as with [Async_uri.listen_ssl], and the
+   peer's ends of them. *)
+let over_pipes to_frame =
   Unix.pipe (Info.of_string "from the peer")
   >>= fun (`Reader from_peer, `Writer peer_out) ->
   Unix.pipe (Info.of_string "to the peer")
-  >>= fun (`Reader peer_in, `Writer to_peer) ->
+  >>| fun (`Reader peer_in, `Writer to_peer) ->
   let r = Reader.create from_peer in
   let conn =
     Fastws_async.of_initialized
@@ -914,14 +977,62 @@ let separate_reader () =
       (Writer.create to_peer)
       Httpun.Headers.empty
       payload
-      text
+      to_frame
   in
-  let peer_out = Writer.create peer_out in
+  conn, r, Reader.create peer_in, Writer.create peer_out
+;;
+
+(* The end of the writer does not end such a reader. A peer that keeps its side
+   open kept ours, for ever. *)
+let separate_reader () =
+  over_pipes text
+  >>= fun (conn, r, peer_in, peer_out) ->
   Writer.write peer_out "\x88\x80\x00\x00\x00\x00";
   within "the end of r" (Pipe.closed (Fastws_async.r conn))
   >>= fun () ->
   within "the end of the reader" (Reader.close_finished r)
-  >>= fun () -> Writer.close peer_out >>= fun () -> Fd.close peer_in
+  >>= fun () -> Writer.close peer_out >>= fun () -> Reader.close peer_in
+;;
+
+(* The peer's Close comes before ours is out, and its payload of one byte is not
+   valid: it is not to be sent back. *)
+let close_crosses_an_invalid_one () =
+  over_pipes text
+  >>= fun (conn, _, peer_in, peer_out) ->
+  Pipe.write_without_pushback (Fastws_async.w conn) (String.make 300_000 'x');
+  Pipe.write_without_pushback (Fastws_async.w conn) "y";
+  Fastws_async.close conn;
+  Writer.write peer_out "\x88\x81\x00\x00\x00\x00Z";
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>= fun () ->
+  within "the end" (Reader.contents peer_in)
+  >>= fun sent ->
+  check string "a Close of our own" "\x88\x00" (String.suffix sent 2);
+  Writer.close peer_out
+;;
+
+(* What [to_frame] starts is not the connection's: its failure goes to whoever made
+   the connection, which goes on. *)
+let late_failure_of_to_frame () =
+  let monitor = Monitor.create () in
+  let failure = Monitor.detach_and_get_next_error monitor in
+  let to_frame m =
+    (Clock_ns.after (Time_ns.Span.of_int_ms 1) >>> fun () -> failwith "late");
+    text m
+  in
+  Scheduler.within' ~monitor (fun () -> over_pipes to_frame)
+  >>= fun (conn, _, peer_in, peer_out) ->
+  Pipe.write_without_pushback (Fastws_async.w conn) "m";
+  within "the failure" failure
+  >>= fun (_ : exn) ->
+  Scheduler.yield_until_no_jobs_remain ()
+  >>= fun () ->
+  check bool "goes on" false (Pipe.is_closed (Fastws_async.w conn));
+  Writer.write peer_out "\x88\x80\x00\x00\x00\x00";
+  within "the end" (Reader.contents peer_in)
+  >>= fun sent ->
+  check string "one message, one Close" "\x81\x01m\x88\x00" sent;
+  Writer.close peer_out
 ;;
 
 (* A header the application got wrong: the client is told, and so is the
@@ -985,6 +1096,11 @@ let () =
            ; test_case "a Close the user writes" `Quick user_writes_a_close
            ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer
            ; test_case "a reader apart from the writer" `Quick separate_reader
+           ; test_case
+               "an invalid Close before ours is out"
+               `Quick
+               close_crosses_an_invalid_one
+           ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
@@ -1024,6 +1140,8 @@ let () =
            ; test_case "our own close is not reported" `Quick own_close_is_not_reported
            ; test_case "on_close raises" `Quick on_close_failure
            ; test_case "a message the user cannot read" `Quick conversion_failure
+           ; test_case "on_pong fails later" `Quick late_failure
+           ; test_case "pings and no reading" `Quick ping_flood
            ; test_case "a burst is sent together" `Quick burst_is_sent_together
            ; test_case "a message that makes no frame" `Quick sending_failure
            ] )

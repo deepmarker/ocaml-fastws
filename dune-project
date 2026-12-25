@@ -42,7 +42,7 @@
   core
   core_unix
   async
-  logs-async
+  logs
   async-uri
   ppx_jane
   (alcotest :with-test)
@@ -55,6 +55,7 @@
  (depends
   ocaml
   core_unix
+  logs-async
   logs-async-reporter
   (fastws-async
    (= :version))))

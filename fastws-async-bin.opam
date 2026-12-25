@@ -11,6 +11,7 @@ depends: [
   "dune" {>= "3.17"}
   "ocaml"
   "core_unix"
+  "logs-async"
   "logs-async-reporter"
   "fastws-async" {= version}
   "odoc" {with-doc}

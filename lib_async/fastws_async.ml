@@ -9,318 +9,6 @@ module Time_ns = Time_ns_unix
 open Fastws
 open Fastws_async_raw
 
-module State = struct
-  type t =
-    { on_pong : Time_ns.t option -> unit
-    ; on_close : Close_frame.t -> unit
-    ; opened : Time_ns.t
-    ; mutable last_recv : Time_ns.t
-      (** When the peer's application last sent something, a text or a binary
-          message. What {!liveness} watches. *)
-    ; mutable late_pong : Frame.t option
-      (** The answer to the last ping, held back while {!Pipe.pushback} says
-          that the peer is not reading. *)
-    ; mutable last_frame : Frame.t option
-      (** The Close frame to end with, once the peer has ended the connection:
-          the answer to its own, or what it did wrong. *)
-    }
-
-  let create ?(on_pong = Fn.ignore) ?(on_close = Fn.ignore) () =
-    let now = Time_ns.now () in
-    { on_pong
-    ; on_close
-    ; opened = now
-    ; last_recv = now
-    ; late_pong = None
-    ; last_frame = None
-    }
-  ;;
-end
-
-(* A peer that sends pings and does not read the pongs must not fill the
-   memory: past this many frames waiting to be written, only the last ping is
-   answered, as RFC 6455 (section 5.5.3) allows. *)
-let max_queued_for_pong = 64
-
-let pong (st : State.t) w2 payload =
-  let frame = Frame.String.pong payload in
-  match st.late_pong with
-  | Some _ -> st.late_pong <- Some frame
-  | None when Pipe.length w2 < max_queued_for_pong ->
-    Pipe.write_without_pushback_if_open w2 frame
-  | None ->
-    st.late_pong <- Some frame;
-    Pipe.pushback w2
-    >>> fun () ->
-    Option.iter st.late_pong ~f:(Pipe.write_without_pushback_if_open w2);
-    st.late_pong <- None
-;;
-
-(* The time a pong carries back, when it answers one of our {!heartbeat}s. The
-   peer may send a pong unasked, with anything in it. *)
-let sent_at (st : State.t) payload =
-  match String.length payload with
-  | 8 ->
-    Int63.of_int64 (Stdlib.String.get_int64_ne payload 0)
-    |> Option.map ~f:Time_ns.of_int63_ns_since_epoch
-    |> Option.filter ~f:(Time_ns.between ~low:st.opened ~high:(Time_ns.now ()))
-  | _ -> None
-;;
-
-(* The Close frame that answers the peer's: the same, or why it is wrong. *)
-let answer_close src (st : State.t) ({ Frame.payload; _ } as frame) =
-  match Close_frame.of_payload payload with
-  | Error Close_frame.Invalid_utf8_reason ->
-    Frame.String.closef ~status:InconsistentData "close reason is not valid UTF-8"
-  | Error error ->
-    Frame.String.closef
-      ~status:ProtocolError
-      "invalid close frame: %a"
-      Close_frame.pp_error
-      error
-  | Ok close ->
-    st.on_close close;
-    (match Option.map close.code ~f:Status.of_int with
-     | None | Some (NormalClosure | GoingAway) ->
-       Logs.debug ~src (fun m ->
-         m "Remote endpoint closed connection %a" Close_frame.pp close)
-     | Some _ ->
-       Logs.err ~src (fun m ->
-         m "Remote endpoint closed connection with error %a" Close_frame.pp close));
-    frame
-;;
-
-let heartbeat src w span =
-  let buf = Bytes.create 8 in
-  let now_str () =
-    Time_ns.(now () |> to_int63_ns_since_epoch)
-    |> Int63.to_int64
-    |> fun x ->
-    Bytes.unsafe_set_int64 buf 0 x;
-    Bytes.to_string buf
-  in
-  let write_ping () =
-    Logs_async.debug ~src (fun m -> m "-> PING")
-    >>= fun () ->
-    let ping = Frame.String.ping (now_str ()) in
-    Pipe.write_if_open w ping
-  in
-  let start = Time_ns.(add (now ()) span) in
-  let stop = Pipe.closed w in
-  Clock_ns.run_at_intervals' ~continue_on_error:false ~start ~stop span write_ping
-;;
-
-(* Declare a connection dead when the peer's *application* has sent nothing for
-   [span].
-
-   A write proves nothing about the peer: it succeeds into the kernel's send
-   buffer whether or not anyone is still listening, and the failure only
-   surfaces when TCP gives up retransmitting -- [tcp_retries2], a quarter of an
-   hour on a default Linux. That is what a machine resuming from suspend
-   produces: sockets still ESTABLISHED, data piling up unacknowledged, and a
-   feed that reads as subscribed while delivering nothing.
-
-   So the clock runs on what arrives -- but only on what arrives *for the
-   application*, which is Text and Binary. A native pong does not count, and
-   that is the whole point of the distinction: RFC 6455 ping/pong is answered
-   by the peer's websocket library, below and independently of whatever is
-   producing market data, so a pong says the library is alive and says nothing
-   about the feed behind it. A venue whose publisher has wedged while its
-   library keeps pouring out pongs is exactly the connection this exists to
-   catch, and counting pongs would make it invisible.
-
-   What that costs is that native pings can no longer keep a quiet connection
-   off the deadline. The evidence has to be application traffic: the venue's
-   data, or its answer to the venue's own application-level ping, which is an
-   ordinary Text frame and counts like any other. Every venue that defines such
-   a ping wants it used, and this is why. *)
-let liveness src (st : State.t) span r2 w2 =
-  (* Check several times per deadline: on a period equal to [span] a
-     connection can go up to twice the deadline before anyone looks. The floor
-     only keeps the timer off a hot loop -- real deadlines are seconds, so it
-     does not bind in production. *)
-  let period = Time_ns.Span.(max (span / 4.) (of_int_ms 100)) in
-  Clock_ns.every ~stop:(Pipe.closed w2) period (fun () ->
-    let elapsed = Time_ns.diff (Time_ns.now ()) st.last_recv in
-    if Time_ns.Span.( > ) elapsed span && not (Pipe.is_closed r2)
-    then (
-      Logs.err ~src (fun m ->
-        m
-          "no frame received for %a, declaring the connection dead"
-          Time_ns.Span.pp
-          elapsed);
-      Pipe.close_read r2;
-      Pipe.close w2))
-;;
-
-(* The receiving side of a connection: [w2] takes the frames that answer the
-   peer's, [to_user] the messages. *)
-type 'r receiver =
-  { src : Logs.src
-  ; monitor : Monitor.t option
-  ; st : State.t
-  ; of_frame : Frame.t -> 'r
-  ; w2 : Frame.t Pipe.Writer.t
-  ; to_user : 'r Pipe.Writer.t
-  }
-
-(* What to do after a frame from the peer: read on, or end the connection with
-   this Close frame. *)
-type outcome =
-  | Read_on
-  | End of Frame.t
-
-let deliver t messages frame =
-  (* Only a frame that reaches the application counts as liveness: see
-     {!liveness}. *)
-  t.st.last_recv <- Time_ns.now ();
-  Queue.enqueue messages (t.of_frame frame);
-  Read_on
-;;
-
-let on_frame t messages (frame : Frame.t) =
-  Logs.debug ~src:t.src (fun m -> m "<- %a" Frame.pp frame);
-  match frame.header.opcode with
-  | (Text | Binary | Close) when Pipe.is_closed t.to_user ->
-    (* The user has closed the connection. A message comes too late, and a Close
-       frame is only the peer's answer to ours. *)
-    if Frame.is_close frame then End frame else Read_on
-  | Text | Binary -> deliver t messages frame
-  | Ping ->
-    pong t.st t.w2 frame.payload;
-    Read_on
-  | Pong ->
-    t.st.on_pong (sent_at t.st frame.payload);
-    Read_on
-  | Close -> End (answer_close t.src t.st frame)
-  | (Continuation | Ctrl _ | Nonctrl _) as opcode ->
-    raise_s [%message "BUG: the decoder let through" (opcode : Opcode.t)]
-;;
-
-(* The functions given are the user's. When one raises, the connection ends, and
-   there is nobody to give the exception to but the monitor. *)
-let report src monitor what exn =
-  Logs.err ~src (fun m -> m "%s, closing: %a" what Exn.pp exn);
-  Option.iter monitor ~f:(fun m -> Monitor.send_exn m exn)
-;;
-
-let on_incoming t messages = function
-  | Ok frame ->
-    (match on_frame t messages frame with
-     | outcome -> outcome
-     | exception exn ->
-       report t.src t.monitor "cannot take a frame" exn;
-       End (Frame.String.close ~status:(UnsupportedDataType, None) ()))
-  | Error { Decoder.status; reason } ->
-    Logs.err ~src:t.src (fun m -> m "closing on a protocol violation: %s" reason);
-    End (Frame.String.closef ~status "%s" reason)
-;;
-
-let rec on_batch ~f q =
-  match Queue.dequeue q with
-  | None -> Read_on
-  | Some incoming ->
-    (match f incoming with
-     | Read_on -> on_batch ~f q
-     | End _ as outcome -> outcome)
-;;
-
-(* The peer ended the connection, properly or not. The messages it sent before
-   that still count: the user has this long to take them and to answer on [w],
-   and the Close frame goes out behind the answers. *)
-let last_words = Time_ns.Span.of_int_sec 1
-
-let wait_for_answers t w =
-  let answered =
-    Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed w
-  in
-  Clock_ns.with_timeout last_words answered >>| ignore
-;;
-
-let give t messages =
-  if Pipe.is_closed t.to_user
-  then Deferred.unit
-  else Pipe.transfer_in t.to_user ~from:messages
-;;
-
-let rec read_loop t ~incoming ~w =
-  Pipe.read' incoming
-  >>= function
-  | `Eof -> Deferred.unit
-  | `Ok batch ->
-    let messages = Queue.create ~capacity:(Queue.length batch) () in
-    (match on_batch batch ~f:(on_incoming t messages) with
-     | Read_on -> give t messages >>= fun () -> read_loop t ~incoming ~w
-     | End close ->
-       t.st.last_frame <- Some close;
-       Pipe.close_read incoming;
-       don't_wait_for (give t messages);
-       wait_for_answers t w >>| fun () -> Pipe.write_without_pushback_if_open t.w2 close)
-;;
-
-let compress deflate (frame : Frame.t) =
-  match frame.header.opcode with
-  | (Text | Binary) when frame.header.final ->
-    Permessage_deflate.compress deflate frame.payload
-    |> Frame.with_compressed_payload frame
-  | _ -> frame
-;;
-
-(* How long a connection lasts once the user has closed it: to send what is
-   still queued, the Close frame last, and for the peer to answer with its
-   own. *)
-let close_timeout = Time_ns.Span.of_int_sec 5
-
-(* How many messages are turned into frames at a time. Fewer than
-   [max_queued_for_pong], so that a pong need not wait for a long queue. *)
-let max_batch = 32
-
-let write_loop (st : State.t) to_frame ?deflate ~from_user ~w2 ~socket_writer () =
-  let to_frame =
-    match deflate with
-    | None -> to_frame
-    | Some deflate -> fun x -> compress deflate (to_frame x)
-  in
-  (* Nothing follows a Close frame: when the user writes one, that closes [w]. *)
-  let to_last_frame x =
-    let frame = to_frame x in
-    if Frame.is_close frame then Pipe.close_read from_user;
-    frame
-  in
-  let consumer =
-    Pipe.add_consumer from_user ~downstream_flushed:(fun () -> Pipe.downstream_flushed w2)
-  in
-  (* Together, so that they leave in one system call, but one after the other:
-     when one cannot be made into a frame, those before it are sent. *)
-  let send messages =
-    Queue.iter messages ~f:(fun x ->
-      Pipe.write_without_pushback_if_open w2 (to_last_frame x));
-    Pipe.pushback w2
-  in
-  let sending =
-    Pipe.iter'
-      from_user
-      ~continue_on_error:false
-      ~max_queue_length:max_batch
-      ~flushed:(Consumer consumer)
-      ~f:send
-  in
-  let closing_handshake =
-    Deferred.any_unit [ sending; Pipe.closed w2 ]
-    >>= fun () ->
-    let close = Option.value st.last_frame ~default:(Frame.String.close ()) in
-    Pipe.write_without_pushback_if_open w2 close;
-    Pipe.closed w2
-  in
-  let too_late =
-    Pipe.closed from_user
-    >>= fun () ->
-    Clock_ns.after close_timeout
-    >>= fun () -> Writer.close ~force_close:Deferred.unit socket_writer
-  in
-  Deferred.any_unit [ closing_handshake; too_late ]
-;;
-
 type transport =
   { socket : ([ `Active ], Socket.Address.Inet.t) Socket.t
   ; tls : Async_uri.Chunked.tls_info option
@@ -345,52 +33,11 @@ let default_log = Logs.Src.create "fastws.async"
 (* As large as a frame could be when frames were all that was limited. *)
 let default_max_message_size = 100 * 1024 * 1024
 
-(* Closing either pipe closes the connection, and the connection ending, for
-   whatever reason, closes both. [w2] is what holds it up: closing it closes the
-   socket, once what was written is flushed. *)
-let after_init
-      ?transport
-      ?hb
-      ?max_idle
-      ?deflate
-      ?on_pong
-      ?on_close
-      ?monitor
-      src
-      ~socket_writer
-      (incoming, w2)
-      of_frame
-      to_frame
-  =
-  let st = State.create ?on_pong ?on_close () in
-  Option.iter hb ~f:(heartbeat src w2);
-  Option.iter max_idle ~f:(fun span -> liveness src st span incoming w2);
-  let r, to_user = Pipe.create () in
-  let from_user, w = Pipe.create () in
-  let reading = read_loop { src; monitor; st; of_frame; w2; to_user } ~incoming ~w in
-  let writing = write_loop st to_frame ?deflate ~from_user ~w2 ~socket_writer in
-  (Monitor.try_with ~extract_exn:true writing
-   >>> fun result ->
-   Result.iter_error result ~f:(report src monitor "cannot send a message");
-   Pipe.close w2;
-   Pipe.close_read from_user;
-   (* [reading] uses it too. *)
-   upon reading (fun () -> Option.iter deflate ~f:Permessage_deflate.close));
-  upon reading (fun () ->
-    Pipe.close to_user;
-    Pipe.close w2);
-  upon (Pipe.closed r) (fun () -> Pipe.close w);
-  (* When it is the user who closes, what [r] still holds is not wanted. When it
-     is the connection that ended, it is. *)
-  upon (Pipe.closed w) (fun () -> if not (Pipe.is_closed w2) then Pipe.close_read r);
-  Fields.create ~r ~w ~transport
-;;
-
 let connect
       ?(src = default_log)
       ?transport
       ?timeout
-      ?max_message_size:(max = default_max_message_size)
+      ?(max_message_size = default_max_message_size)
       ?on_pong
       ?on_close
       ?extra_headers
@@ -405,31 +52,25 @@ let connect
       of_frame
       to_frame
   =
-  connect
-    ?timeout
-    ?extra_headers
-    ?extensions
-    ?protocols
-    ?monitor
-    ~max_message_size:max
-    src
-    url
-    r
-    w
-  >>|? fun (deflate, incoming, w2) ->
-  after_init
-    ?transport
-    ?hb
-    ?max_idle
-    ?deflate
-    ?on_pong
-    ?on_close
-    ?monitor
-    src
-    ~socket_writer:w
-    (incoming, w2)
-    of_frame
-    to_frame
+  connect ?timeout ?extra_headers ?extensions ?protocols src url r w
+  >>|? fun deflate ->
+  let r, w =
+    Connection.create
+      ~src
+      ?monitor
+      ?on_pong
+      ?on_close
+      ?hb
+      ?max_idle
+      ?deflate
+      ~max_message_size
+      ~role:`Client
+      ~of_frame
+      ~to_frame
+      r
+      w
+  in
+  { r; w; transport }
 ;;
 
 let deflate_of_headers headers =
@@ -448,7 +89,7 @@ let deflate_of_headers headers =
 let of_initialized
       ?(src = default_log)
       ?transport
-      ?max_message_size:(max = default_max_message_size)
+      ?(max_message_size = default_max_message_size)
       ?on_pong
       ?on_close
       ?monitor
@@ -460,20 +101,23 @@ let of_initialized
       of_frame
       to_frame
   =
-  let deflate = deflate_of_headers headers in
-  after_init
-    ?transport
-    ?hb
-    ?max_idle
-    ?deflate
-    ?on_pong
-    ?on_close
-    ?monitor
-    src
-    ~socket_writer:w
-    (of_initialized ?monitor ?deflate ~max_message_size:max `Server src r w)
-    of_frame
-    to_frame
+  let r, w =
+    Connection.create
+      ~src
+      ?monitor
+      ?on_pong
+      ?on_close
+      ?hb
+      ?max_idle
+      ?deflate:(deflate_of_headers headers)
+      ~max_message_size
+      ~role:`Server
+      ~of_frame
+      ~to_frame
+      r
+      w
+  in
+  { r; w; transport }
 ;;
 
 (* The server side of the opening handshake (RFC 6455, section 4.2): read the
