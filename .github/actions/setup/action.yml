@@ -1,0 +1,17 @@
+name: Set up
+description: An OCaml compiler, and what the packages declare that they need
+inputs:
+  ocaml-compiler:
+    description: As ocaml/setup-ocaml takes it
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
+      with:
+        ocaml-compiler: ${{ inputs.ocaml-compiler }}
+    # Until opam has this release: https://github.com/ocaml/opam-repository
+    - run: opam pin add --no-action async-uri.0.6.0 'git+https://github.com/vbmithr/async-uri#a5acf2a7c02470218380fed7215b605ce45d6b9d'
+      shell: bash
+    - run: opam install . --deps-only --with-test
+      shell: bash

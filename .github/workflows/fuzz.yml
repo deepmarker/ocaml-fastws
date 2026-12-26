@@ -1,0 +1,47 @@
+name: Fuzz
+
+# Every CI run replays fuzz/corpus. This looks for new inputs, for longer than a
+# pull request should wait, but when it is the fuzzing itself that changes.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long, in minutes
+        default: "30"
+  pull_request:
+    paths:
+      - fuzz/**
+      - .github/actions/setup/**
+      - .github/workflows/fuzz.yml
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          ocaml-compiler: ocaml-variants.5.5.2+options,ocaml-option-afl
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes afl++
+          opam install afl-persistent
+      - run: opam exec -- fuzz/run.sh
+        env:
+          MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '5') || '30' }}
+      # The names AFL gives have colons, which an artifact cannot have.
+      - if: failure()
+        run: tar --create --gzip --file fuzz.tar.gz --directory fuzz _out
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz
+          path: fuzz.tar.gz
