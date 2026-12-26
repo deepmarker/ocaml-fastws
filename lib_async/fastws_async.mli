@@ -37,8 +37,8 @@ type transport =
 
     {b Keep reading {!r}}, even to ignore what comes. While a message waits there
     nothing more is read from the socket, so that a ping, a Close frame or the
-    peer hanging up go unseen until it is taken. [hb] or [max_idle], below, bound
-    that time. *)
+    peer hanging up go unseen until it is taken. [max_idle], below, bounds that
+    time. [hb] does not, but for a peer that has hung up: a ping to it fails. *)
 type ('r, 'w) t
 
 val r : ('r, _) t -> 'r Pipe.Reader.t
