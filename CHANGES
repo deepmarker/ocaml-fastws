@@ -3,6 +3,7 @@ Unreleased
 
 Behaviour to watch when upgrading:
 
+- The packages require OCaml 4.14 and camlzip 1.12, which the code relies on.
 - A text message that is not valid UTF-8 closes the connection with 1007, as
   RFC 6455 (section 8.1) requires. It used to be delivered.
 - A client refuses a server whose answer lacks `Connection: Upgrade`, or accepts

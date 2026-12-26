@@ -19,7 +19,8 @@
  (name fastws)
  (synopsis "Fast websocket library")
  (depends
-  ocaml
+  (ocaml
+   (>= 4.14))
   sexplib
   ppx_sexp_conv
   faraday
@@ -37,7 +38,8 @@
    (= :version))
   httpun
   digestif
-  camlzip
+  (camlzip
+   (>= 1.12))
   uri-sexp
   core
   core_unix
