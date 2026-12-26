@@ -127,6 +127,24 @@ let fails_fast () =
     (decode ~chunk:3 (String.prefix whole 3))
 ;;
 
+(* The decoder of a connection that failed lives on until the connection is
+   closed. *)
+let a_violation_frees () =
+  let check_kept what last =
+    let t = Decoder.create ~max_message_size:10_000_000 `Client in
+    let bytes = frame ~final:false Text (String.make 1_000_000 'a') ^ last in
+    let buf = Bigstring.of_string bytes in
+    (match Decoder.feed t buf ~pos:0 ~len:(String.length bytes) ~f:ignore with
+     | Error _ -> ()
+     | Ok _ -> failf "%s: no violation" what);
+    let kept = Obj.reachable_words (Obj.repr t) * Sys.word_size_in_bits / 8 in
+    check bool what true (kept < 1_000)
+  in
+  check_kept "of the protocol" (frame Text "b");
+  check_kept "of UTF-8, at the end" (frame Continuation "\xe2");
+  check_kept "of UTF-8, inside a frame" (String.prefix (frame Continuation "\xffbc") 3)
+;;
+
 let deflate = []
 
 let reserved_bits =
@@ -323,7 +341,10 @@ let () =
   run
     "fastws decoder"
     [ "messages", messages
-    ; "violations", test_case "fails fast" `Quick fails_fast :: violations
+    ; ( "violations"
+      , test_case "fails fast" `Quick fails_fast
+        :: test_case "frees" `Quick a_violation_frees
+        :: violations )
     ; "reserved bits", reserved_bits
     ; "sizes", test_case "large messages pause" `Quick large_messages_pause :: sizes
     ; ( "parts"
