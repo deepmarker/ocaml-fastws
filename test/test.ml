@@ -162,6 +162,92 @@ let close_frames =
   ]
 ;;
 
+let feed_utf8 ?(pos = 0) ?len t b =
+  let len = Option.value len ~default:(Bytes.length b - pos) in
+  Utf8.feed t b ~pos ~len
+;;
+
+let utf8_of_uchar c =
+  let b = Bytes.create (Uchar.utf_8_byte_length c) in
+  ignore (Bytes.set_utf_8_uchar b 0 c);
+  b
+;;
+
+(* A cut inside a character leaves it neither whole nor invalid. *)
+let every_character () =
+  let check_cut c b cut =
+    let first = feed_utf8 Utf8.start b ~len:cut in
+    let is_between = cut = 0 || cut = Bytes.length b in
+    if
+      Utf8.is_invalid first
+      || Utf8.is_complete first <> is_between
+      || not (Utf8.is_complete (feed_utf8 first b ~pos:cut))
+    then failf "U+%04X cut at %d" (Uchar.to_int c) cut
+  in
+  let rec from c =
+    let b = utf8_of_uchar c in
+    for cut = 0 to Bytes.length b do
+      check_cut c b cut
+    done;
+    if not (Uchar.equal c Uchar.max) then from (Uchar.succ c)
+  in
+  from Uchar.min
+;;
+
+(* Every byte after every beginning of a character, so that each is refused at
+   the first byte that no character has there, neither before nor after. A string
+   can go on if one of [endings] makes it valid for the stdlib. *)
+let every_next_byte () =
+  let endings = [ ""; "\x80"; "\x80\x80"; "\x80\x80\x80"; "\xa0\x80"; "\x90\x80\x80" ] in
+  let check_string s =
+    let t = feed_utf8 Utf8.start (Bytes.of_string s) in
+    let can_go_on = List.exists (fun e -> String.is_valid_utf_8 (s ^ e)) endings in
+    if
+      Utf8.is_invalid t = can_go_on
+      || Utf8.is_complete t <> String.is_valid_utf_8 s
+      || Utf8.is_valid s <> String.is_valid_utf_8 s
+    then failf "%S" s
+  in
+  let bytes = List.init 256 (fun i -> String.make 1 (Char.chr i)) in
+  let beginnings = [ ""; "\xe1\x80"; "\xf1\x80"; "\xf1\x80\x80" ] @ bytes in
+  List.iter (fun s -> List.iter (fun byte -> check_string (s ^ byte)) bytes) beginnings
+;;
+
+(* ASCII is skipped many bytes at a time: a byte that is not must be seen
+   wherever it is, and those on either side of the slice must not. *)
+let every_slice () =
+  for pos = 0 to 8 do
+    for len = 0 to 80 do
+      let slice = Bytes.make (pos + len + 40) '\xff' in
+      Bytes.fill slice pos len 'a';
+      let feed () = feed_utf8 Utf8.start slice ~pos ~len in
+      if not (Utf8.is_complete (feed ())) then failf "%d bytes at %d" len pos;
+      for bad = pos to pos + len - 1 do
+        Bytes.set slice bad '\x80';
+        if not (Utf8.is_invalid (feed ())) then failf "%d of %d bytes at %d" bad len pos;
+        Bytes.set slice bad 'a'
+      done
+    done
+  done
+;;
+
+let feeding_allocates_nothing () =
+  let b = Bytes.of_string (String.make 100 'a' ^ "\xe2\x82\xac" ^ String.make 10 'a') in
+  let before = Gc.minor_words () in
+  for _ = 1 to 10_000 do
+    ignore (Sys.opaque_identity (Utf8.feed Utf8.start b ~pos:0 ~len:(Bytes.length b)))
+  done;
+  check bool "less than a word a call" true (Gc.minor_words () -. before < 10_000.)
+;;
+
+let utf8 =
+  [ test_case "every character, cut anywhere" `Quick every_character
+  ; test_case "every next byte" `Quick every_next_byte
+  ; test_case "every slice" `Quick every_slice
+  ; test_case "no allocation" `Quick feeding_allocates_nothing
+  ]
+;;
+
 let () =
   run
     "fastws"
@@ -169,6 +255,7 @@ let () =
     ; "roundtrip_masked", roundtrip_masked
     ; "roundtrip_multi", roundtrip_unmasked_multi
     ; "roundtrip_masked_multi", roundtrip_masked_multi
+    ; "UTF-8", utf8
     ; "close frames", close_frames
     ; "masking", [ test_case "keys" `Quick masking_keys_are_new ]
     ]

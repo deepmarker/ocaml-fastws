@@ -14,19 +14,19 @@ type t =
 
 let start = Between_characters
 
-let lead = function
+let[@inline] lead = function
   | '\x00' .. '\x7f' -> Between_characters
   | '\xc2' .. '\xdf' -> One_more
   | '\xe0' -> After_e0
+  | '\xe1' .. '\xec' | '\xee' .. '\xef' -> Two_more
   | '\xed' -> After_ed
-  | '\xe1' .. '\xef' -> Two_more
   | '\xf0' -> After_f0
   | '\xf1' .. '\xf3' -> Three_more
   | '\xf4' -> After_f4
   | '\x80' .. '\xc1' | '\xf5' .. '\xff' -> Invalid
 ;;
 
-let next t byte =
+let[@inline] next t byte =
   match t, byte with
   | Between_characters, _ -> lead byte
   | One_more, '\x80' .. '\xbf' -> Between_characters
@@ -44,6 +44,7 @@ external get8 : bytes -> int -> int64 = "%caml_bytes_get64u"
 let[@inline] is_ascii word = Int64.logand word 0x8080808080808080L = 0L
 
 (* The caller checks the bounds. *)
+let[@inline] is_ascii1 b pos = Bytes.unsafe_get b pos < '\x80'
 let[@inline] is_ascii8 b pos = is_ascii (get8 b pos)
 
 let[@inline] is_ascii32 b pos =
@@ -53,18 +54,38 @@ let[@inline] is_ascii32 b pos =
        (Int64.logor (get8 b (pos + 16)) (get8 b (pos + 24))))
 ;;
 
-(* Many ASCII bytes at a time: most text on a feed is ASCII JSON. *)
-let feed t b ~pos ~len =
-  if pos < 0 || len < 0 || len > Bytes.length b - pos then invalid_arg "Utf8.feed";
-  let stop = pos + len in
-  let rec go t pos =
+(* Where the ASCII that starts at [pos] ends. In long steps, as most text on a
+   feed is ASCII JSON, and a step that failed is not tried again: what stopped it
+   is still ahead. *)
+let skip_ascii b ~pos ~stop =
+  let at = ref pos in
+  while !at + 32 <= stop && is_ascii32 b !at do
+    at := !at + 32
+  done;
+  while !at + 8 <= stop && is_ascii8 b !at do
+    at := !at + 8
+  done;
+  while !at < stop && is_ascii1 b !at do
+    incr at
+  done;
+  !at
+;;
+
+(* Not local to [feed], where each call would allocate its closure. *)
+let rec scan t b ~pos ~stop =
+  if pos = stop
+  then t
+  else (
     match t with
     | Invalid -> Invalid
-    | Between_characters when pos + 32 <= stop && is_ascii32 b pos -> go t (pos + 32)
-    | Between_characters when pos + 8 <= stop && is_ascii8 b pos -> go t (pos + 8)
-    | _ -> if pos = stop then t else go (next t (Bytes.unsafe_get b pos)) (pos + 1)
-  in
-  go t pos
+    | Between_characters when is_ascii1 b pos ->
+      scan t b ~pos:(skip_ascii b ~pos ~stop) ~stop
+    | _ -> scan (next t (Bytes.unsafe_get b pos)) b ~pos:(pos + 1) ~stop)
+;;
+
+let feed t b ~pos ~len =
+  if pos < 0 || len < 0 || len > Bytes.length b - pos then invalid_arg "Utf8.feed";
+  scan t b ~pos ~stop:(pos + len)
 ;;
 
 let is_invalid t = t = Invalid
