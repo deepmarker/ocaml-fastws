@@ -31,24 +31,31 @@ let is_control c =
   code < 0x20 || (code >= 0x7f && code < 0xa0)
 ;;
 
-let escape_controls s =
-  let b = Buffer.create (String.length s) in
+(* [s] up to [stop], less a character that [stop] would cut. *)
+let escape_controls s ~stop =
+  let b = Buffer.create stop in
   let rec add pos =
-    if pos < String.length s
+    if pos < stop
     then (
       let decoded = String.get_utf_8_uchar s pos in
       let length = Uchar.utf_decode_length decoded in
-      let character = String.sub s pos length in
       let is_safe =
         Uchar.utf_decode_is_valid decoded
         && not (is_control (Uchar.utf_decode_uchar decoded))
       in
-      Buffer.add_string b (if is_safe then character else String.escaped character);
-      add (pos + length))
+      if pos + length <= stop
+      then (
+        if is_safe
+        then Buffer.add_substring b s pos length
+        else Buffer.add_string b (String.escaped (String.sub s pos length));
+        add (pos + length)))
   in
   add 0;
   Buffer.contents b
 ;;
+
+(* A longer text is cut, unless FASTWS_PP_FULL is set. *)
+let max_shown = 4096
 
 let pp ppf = function
   | { header; _ } when Header.has_rsv1 header ->
@@ -56,21 +63,14 @@ let pp ppf = function
     Format.fprintf ppf "%a <compressed data>" Sexplib.Sexp.pp (Header.sexp_of_t header)
   | { header = { opcode = Text; _ } as header; payload } ->
     let len = String.length payload in
-    if Option.is_some (Sys.getenv_opt "FASTWS_PP_FULL") || len < 1024
-    then
-      Format.fprintf
-        ppf
-        "%a <%s>"
-        Sexplib.Sexp.pp
-        (Header.sexp_of_t header)
-        (escape_controls payload)
-    else
-      Format.fprintf
-        ppf
-        "%a <%s...>"
-        Sexplib.Sexp.pp
-        (Header.sexp_of_t header)
-        (escape_controls String.(sub payload 0 (min 4096 (length payload))))
+    let is_whole = len <= max_shown || Option.is_some (Sys.getenv_opt "FASTWS_PP_FULL") in
+    Format.fprintf
+      ppf
+      "%a <%s%s>"
+      Sexplib.Sexp.pp
+      (Header.sexp_of_t header)
+      (escape_controls payload ~stop:(if is_whole then len else max_shown))
+      (if is_whole then "" else "...")
   | { header; _ } ->
     Format.fprintf ppf "%a <binary data>" Sexplib.Sexp.pp (Header.sexp_of_t header)
 ;;

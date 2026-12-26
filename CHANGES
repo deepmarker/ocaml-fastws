@@ -55,6 +55,8 @@ Fixed:
   the RFC wants broke the next one.
 - A client that offers `permessage-deflate` with parameters checks that the
   answer keeps to them, and keeps to the `client_max_window_bits` it promised.
+- A text of 1 to 4 KiB was logged whole, but with dots as if it were not, and a
+  longer one could be cut inside a character.
 - What a peer sends is escaped in logs. Of a handshake, the values of the
   client's headers and the cookies of the answer are not logged.
 

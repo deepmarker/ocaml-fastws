@@ -337,6 +337,20 @@ let logs_are_escaped () =
   check bool "text as it is" true (String.is_substring shown ~substring:"é")
 ;;
 
+(* Three dots only where something is missing, and never part of a character. *)
+let long_logs_are_cut () =
+  let check_shown what text expected =
+    let shown = Format.asprintf "%a" Frame.pp (Frame.String.text text) in
+    let ending = String.drop_prefix shown (String.rindex_exn shown '<') in
+    check string what ("<" ^ expected ^ ">") ending
+  in
+  let a n = String.make n 'a' in
+  check_shown "whole" (a 4096) (a 4096);
+  check_shown "one byte more" (a 4097) (a 4096 ^ "...");
+  check_shown "a character that just fits" (a 4094 ^ "éb") (a 4094 ^ "é...");
+  check_shown "a character across the limit" (a 4095 ^ "éb") (a 4095 ^ "...")
+;;
+
 let () =
   run
     "fastws decoder"
@@ -352,6 +366,7 @@ let () =
         ; test_case "masking" `Quick mask_in_pieces
         ; test_case "random keys" `Quick keys_differ
         ; test_case "logs" `Quick logs_are_escaped
+        ; test_case "long logs" `Quick long_logs_are_cut
         ] )
     ]
 ;;
