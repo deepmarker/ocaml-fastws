@@ -13,6 +13,7 @@ depends: [
   "core_unix"
   "logs-async"
   "logs-async-reporter"
+  "ppx_jane"
   "fastws-async" {= version}
   "odoc" {with-doc}
 ]

@@ -55,6 +55,9 @@ Fixed:
 - What a peer sends is escaped in logs. Of a handshake, the values of the
   client's headers and the cookies of the answer are not logged.
 
+- `fastws-async` did not declare that it needs base64, and opam could not run the
+  tests of `fastws` by itself.
+
 Faster:
 
 - A message goes from the socket to `r`, and from `w` to the socket, without the

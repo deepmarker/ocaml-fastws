@@ -37,6 +37,7 @@
    (= :version))
   httpun
   digestif
+  base64
   camlzip
   uri-sexp
   core
@@ -57,5 +58,6 @@
   core_unix
   logs-async
   logs-async-reporter
+  ppx_jane
   (fastws-async
    (= :version))))

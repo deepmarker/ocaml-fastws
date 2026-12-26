@@ -11,6 +11,7 @@
  (modules test_decoder)
  (preprocess
   (pps ppx_jane))
+ (package fastws-async)
  (libraries core fastws fastws-async alcotest))
 
 (test
@@ -18,6 +19,7 @@
  (modules test_permessage_deflate)
  (preprocess
   (pps ppx_jane))
+ (package fastws-async)
  (libraries core fastws-async alcotest))
 
 (test
@@ -25,6 +27,7 @@
  (modules test_timeout)
  (preprocess
   (pps ppx_jane))
+ (package fastws-async)
  (libraries core async fastws-async))
 
 (executable
@@ -53,6 +56,7 @@
  (modules test_liveness)
  (preprocess
   (pps ppx_jane))
+ (package fastws-async)
  (libraries core async httpun fastws fastws-async))
 
 (test
@@ -60,6 +64,7 @@
  (modules test_server)
  (preprocess
   (pps ppx_jane))
+ (package fastws-async)
  (libraries
   core
   async

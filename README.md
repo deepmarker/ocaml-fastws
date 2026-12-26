@@ -107,7 +107,14 @@ What only the application can do:
 ## Building
 
 ```sh
+opam install . --deps-only --with-test
 dune build @install @runtest
+```
+
+fastws needs async-uri 0.6.0. Until opam has it:
+
+```sh
+opam pin add async-uri.0.6.0 'git+https://github.com/vbmithr/async-uri#0.6.0'
 ```
 
 ## Autobahn test suite
