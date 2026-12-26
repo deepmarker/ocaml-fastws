@@ -1,4 +1,4 @@
-.PHONY: all autobahn clean
+.PHONY: all autobahn clean fuzz
 
 all:
 	dune build @install @runtest
@@ -7,6 +7,10 @@ all:
 autobahn:
 	autobahn/run.sh client
 	autobahn/run.sh server
+
+# Inputs that make it fail, see README.md.
+fuzz:
+	fuzz/run.sh
 
 clean:
 	dune clean

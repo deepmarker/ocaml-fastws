@@ -73,6 +73,8 @@ Added:
 
 - `autobahn/run.sh` runs the Autobahn test suite, all 517 cases, against the
   client and the server, and fails unless every one passes strictly.
+- `fuzz/run.sh` looks for bytes that make the library fail, hang, or differ from
+  a receiver written straight from the RFCs.
 - `Server.accept ?authorize`, to check the `Origin` or credentials before
   answering (403), `?deflate`, `?handshake_timeout` and `?max_message_size`;
   `Server.serve ?max_connections`.

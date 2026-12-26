@@ -1,0 +1,5 @@
+GET / HTTP/1.1
+Bad name: x
+
+HTTP/1.1 0x65 A
+

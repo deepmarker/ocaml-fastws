@@ -1,0 +1,87 @@
+; Where an input comes from: AFL, many for one process when afl-persistent is
+; installed, or files. Only fuzzing needs it, see run.sh.
+
+(library
+ (name fuzz_main)
+ (wrapped false)
+ (modules fuzz_main persistent)
+ (libraries
+  unix
+  (select
+   persistent.ml
+   from
+   (afl-persistent -> persistent.afl.ml)
+   (-> persistent.once.ml))))
+
+(executable
+ (name fuzz_codec)
+ (modules fuzz_codec)
+ (libraries fuzz_main fastws bigstringaf))
+
+(executables
+ (names fuzz_decoder fuzz_deflate)
+ (modules fuzz_decoder fuzz_deflate)
+ (libraries fuzz_main fastws fastws-async bigstringaf))
+
+; The handshake again without its interfaces: what is worth fuzzing there does no
+; I/O, and is not for users.
+
+(copy_files#
+ (files
+  ../lib_async/{connection,decoder,fastws_async,fastws_async_raw,http_head,permessage_deflate}.ml))
+
+(copy_files# ../lib_async/zlib_reset_stubs.c)
+
+(library
+ (name fastws_async_open)
+ (modules
+  connection
+  decoder
+  fastws_async
+  fastws_async_raw
+  http_head
+  permessage_deflate)
+ (preprocess
+  (pps ppx_jane))
+ (foreign_stubs
+  (language c)
+  (names zlib_reset_stubs))
+ (libraries
+  httpun
+  digestif.c
+  base64
+  fastws
+  core
+  core_unix
+  async
+  logs
+  async-uri
+  camlzip))
+
+(executable
+ (name fuzz_handshake)
+ (modules fuzz_handshake)
+ (libraries fuzz_main fastws_async_open httpun bigstringaf))
+
+; The tests replay the corpus.
+
+(rule
+ (alias runtest)
+ (package fastws)
+ (deps
+  (source_tree corpus/codec))
+ (action
+  (run %{exe:fuzz_codec.exe} corpus/codec)))
+
+(rule
+ (alias runtest)
+ (package fastws-async)
+ (deps
+  (source_tree corpus/decoder)
+  (source_tree corpus/deflate)
+  (source_tree corpus/handshake))
+ (action
+  (progn
+   (run %{exe:fuzz_decoder.exe} corpus/decoder)
+   (run %{exe:fuzz_deflate.exe} corpus/deflate)
+   (run %{exe:fuzz_handshake.exe} corpus/handshake))))

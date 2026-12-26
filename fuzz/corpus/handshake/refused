@@ -1,0 +1,6 @@
+GET /chat?a=b HTTP/1.1
+Host: example.co
+
+HTTP/1.1 400 Bad Request
+Content-Length: 0
+

@@ -129,6 +129,28 @@ parts at a time; `JOBS` changes that. Any case that is not strictly passed is a
 failure, except the three for which the suite defines no right answer. The
 reports are in `autobahn/_reports`.
 
+## Fuzzing
+
+```sh
+make fuzz                         # every target, for a minute
+MINUTES=30 fuzz/run.sh decoder    # one of them, for longer
+```
+
+[AFL++] looks for bytes that make the library fail, hang, or be wrong: what it
+does is compared with a simpler way to do the same.
+
+| Target | What it checks |
+|---|---|
+| `codec` | Headers, UTF-8, masking, Close payloads, and what is written to logs. |
+| `decoder` | The receiving side delivers the same messages, and closes with the same status, as a receiver written straight from the RFCs, however the bytes are cut. |
+| `deflate` | A message is the same once compressed and decompressed, for all parameters. What a peer claims to be compressed is refused or stays within the limit. |
+| `handshake` | Requests and responses. A client takes the answer that a server gives to its request. |
+
+The I/O around them is not fuzzed: timeouts, pings and the closing handshake are
+left to the tests and to Autobahn. `fuzz/run.sh` says how to install what it
+needs, and what to do with an input it finds. The tests replay `fuzz/corpus`,
+and a job looks for new inputs every night.
+
 ## Benchmarking permessage-deflate
 
 ```sh
@@ -150,3 +172,4 @@ ISC. See [LICENSE.md](LICENSE.md).
 [Async]: https://github.com/janestreet/async
 [async-uri]: https://github.com/vbmithr/async-uri
 [Autobahn]: https://github.com/crossbario/autobahn-testsuite
+[AFL++]: https://github.com/AFLplusplus/AFLplusplus
