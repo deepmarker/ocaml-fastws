@@ -30,7 +30,8 @@ let decode ?deflate ?(max_message_size = 1000) ?(role = `Client) ~chunk bytes =
   let rec go ~pos ~stop =
     match Decoder.feed t buf ~pos ~len:(stop - pos) ~f with
     | Error { status; _ } -> Queue.enqueue got (sprintf "close %d" (Status.to_int status))
-    | Ok progress ->
+    | Ok (`Paused n) -> go ~pos:(pos + n) ~stop
+    | Ok ((`Continue | `Consumed _) as progress) ->
       let pos =
         match progress with
         | `Continue -> stop
@@ -213,6 +214,29 @@ let sizes =
   ]
 ;;
 
+(* Each message is within the limit, and all of them are in one small chunk: they
+   come a megabyte or so at a time. *)
+let large_messages_pause () =
+  let create role = Deflate.of_params role [] |> Result.ok_or_failwith in
+  let message = Deflate.compress (create `Server) (String.make 300_000 'a') in
+  let batches count =
+    let bytes = String.concat (List.init count ~f:(fun _ -> frame ~rsv:4 Text message)) in
+    let buf = Bigstring.of_string bytes in
+    let t = Decoder.create ~deflate:(create `Client) ~max_message_size:300_000 `Client in
+    let rec go pos =
+      let given = ref 0 in
+      let f { Frame.payload; _ } = given := !given + String.length payload in
+      match Decoder.feed t buf ~pos ~len:(String.length bytes - pos) ~f with
+      | Ok (`Paused n) -> !given :: go (pos + n)
+      | Ok `Continue -> [ !given ]
+      | Ok (`Consumed _) | Error _ -> fail "whole messages"
+    in
+    go 0
+  in
+  check (list int) "ten" [ 1_200_000; 1_200_000; 600_000 ] (batches 10);
+  check (list int) "none left to pause for" [ 1_200_000 ] (batches 4)
+;;
+
 (* The stdlib's validator is the reference. Random bytes are seldom valid, so
    the pieces are characters, some of them broken. *)
 let utf8_agrees_with_stdlib () =
@@ -301,7 +325,7 @@ let () =
     [ "messages", messages
     ; "violations", test_case "fails fast" `Quick fails_fast :: violations
     ; "reserved bits", reserved_bits
-    ; "sizes", sizes
+    ; "sizes", test_case "large messages pause" `Quick large_messages_pause :: sizes
     ; ( "parts"
       , [ test_case "UTF-8" `Quick utf8_agrees_with_stdlib
         ; test_case "masking" `Quick mask_in_pieces
