@@ -27,15 +27,17 @@ type t =
   ; max_message_size : int
   ; mutable message : message option (* a data message missing its last frame *)
   ; mutable frame : frame option (* a frame missing part of its payload *)
+  ; mutable given : int (* the bytes of the payloads that this [feed] gave *)
   }
 
 type progress =
   [ `Continue
   | `Consumed of int * [ `Need of int | `Need_unknown ]
+  | `Paused of int
   ]
 
 let create ?deflate ~max_message_size role =
-  { role; deflate; max_message_size; message = None; frame = None }
+  { role; deflate; max_message_size; message = None; frame = None; given = 0 }
 ;;
 
 let violation status reason = Error { status; reason }
@@ -202,19 +204,24 @@ let message_payload t message =
     else Ok (payload message)
 ;;
 
-let deliver { first; _ } payload ~f =
+let deliver t { first; _ } payload ~f =
   let length = String.length payload in
+  t.given <- t.given + length;
   f { Frame.header = { first with final = true; rsv = 0; mask = None; length }; payload }
 ;;
+
+(* A chunk of a few kilobytes can hold many messages of [max_message_size] once
+   decompressed. After this much the user is to take what there is first. *)
+let max_given = 1024 * 1024
 
 (* [frame] has its whole payload. *)
 let close_frame t { header; into; _ } ~f =
   match header.opcode with
-  | Close | Ping | Pong -> Ok (deliver into (payload into) ~f)
+  | Close | Ping | Pong -> Ok (deliver t into (payload into) ~f)
   | _ when not header.final -> Ok ()
   | _ ->
     if Option.is_some t.message then t.message <- None;
-    Result.map (message_payload t into) ~f:(deliver into ~f)
+    Result.map (message_payload t into) ~f:(deliver t into ~f)
 ;;
 
 (* [pos] is the first byte not decoded yet, of a chunk from [start] to
@@ -248,9 +255,14 @@ and decode_payload t frame buf ~start ~pos ~stop ~f =
     Ok `Continue)
   else (
     t.frame <- None;
+    let pos = pos + len in
     match close_frame t frame ~f with
     | Error _ as e -> e
-    | Ok () -> decode t buf ~start ~pos:(pos + len) ~stop ~f)
+    | Ok () when t.given >= max_given && pos < stop -> Ok (`Paused (pos - start))
+    | Ok () -> decode t buf ~start ~pos ~stop ~f)
 ;;
 
-let feed t buf ~pos ~len ~f = decode t buf ~start:pos ~pos ~stop:(pos + len) ~f
+let feed t buf ~pos ~len ~f =
+  t.given <- 0;
+  decode t buf ~start:pos ~pos ~stop:(pos + len) ~f
+;;

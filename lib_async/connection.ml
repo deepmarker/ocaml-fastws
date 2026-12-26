@@ -278,13 +278,14 @@ let receive t frame =
    not under it. *)
 let handle_chunk t decoder =
   let f = receive t in
-  fun buf ~pos ~len ->
+  (* The chunk ends at [stop], and is decoded up to [pos]. *)
+  let rec go buf ~start ~pos ~stop =
     if has_ended t
     then return `Continue
     else (
       match
         Scheduler.within_context t.context (fun () ->
-          Decoder.feed decoder buf ~pos ~len ~f)
+          Decoder.feed decoder buf ~pos ~len:(stop - pos) ~f)
       with
       | Error () ->
         (* The exception is with the monitor of [context]. *)
@@ -292,7 +293,12 @@ let handle_chunk t decoder =
         return `Continue
       | Ok (Ok _) when has_ended t -> return `Continue
       | Ok (Ok progress) ->
-        Pipe.pushback t.to_user >>| fun () -> (progress :> _ Reader.handle_chunk_result)
+        Pipe.pushback t.to_user
+        >>= fun () ->
+        (match progress with
+         | `Continue -> return `Continue
+         | `Consumed (n, need) -> return (`Consumed (pos - start + n, need))
+         | `Paused n -> go buf ~start ~pos:(pos + n) ~stop)
       | Ok (Error { status; reason }) ->
         if not (has_ended t)
         then (
@@ -300,6 +306,8 @@ let handle_chunk t decoder =
             m "closing on a protocol violation: %s" reason);
           end_with t (Frame.String.closef ~status "%s" reason));
         return `Continue)
+  in
+  fun buf ~pos ~len -> go buf ~start:pos ~pos ~stop:(pos + len)
 ;;
 
 let receive_all t decoder r =

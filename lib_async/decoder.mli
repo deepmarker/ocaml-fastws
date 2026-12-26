@@ -26,10 +26,13 @@ val create
   -> t
 
 (** What to do with the rest of a chunk, as [Reader.read_one_chunk_at_a_time]
-    takes it. *)
+    takes it, except for [`Paused n]: the messages given so far are large enough
+    together for the user to take them first. What follows the first [n] bytes is
+    for another {!feed}, before any more is read. *)
 type progress =
   [ `Continue
   | `Consumed of int * [ `Need of int | `Need_unknown ]
+  | `Paused of int
   ]
 
 (** Decode the next [len] bytes, calling [f] on each message and control frame

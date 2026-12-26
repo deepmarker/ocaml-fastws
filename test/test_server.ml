@@ -432,6 +432,73 @@ let compressed_echo () =
   Tcp.Server.close server
 ;;
 
+let live_bytes () =
+  Gc.full_major ();
+  (Gc.stat ()).live_words * Core.Sys.word_size_in_bits / 8
+;;
+
+(* Forty messages in one chunk of 11 kB, none over the limit, ten megabytes in all,
+   and nothing after them. They wait in the chunk for a slow user, who gets them
+   all. *)
+let large_messages_wait reader () =
+  let module Deflate = Fastws_async__.Permessage_deflate in
+  let size = 256 * 1024 in
+  let count = 40 in
+  let message =
+    let peer = Deflate.of_params `Client [] |> Result.ok_or_failwith in
+    let payload = Deflate.compress peer (String.make size 'a') in
+    let length = String.length payload in
+    let mask = "\x00\x00\x00\x00" in
+    let header = Fastws.Header.create ~rsv:Fastws.Header.rsv1 ~mask ~length Text in
+    Fastws.Frame.to_bytes { header; payload } |> Bytes.to_string
+  in
+  reader (String.concat (List.init count ~f:(fun _ -> message)))
+  >>= fun reader ->
+  Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+  >>= fun (writer, _) ->
+  let conn =
+    Fastws_async.of_initialized
+      ~max_message_size:size
+      reader
+      writer
+      (Httpun.Headers.of_list [ "Sec-WebSocket-Extensions", "permessage-deflate" ])
+      payload
+      text
+  in
+  let r = Fastws_async.r conn in
+  let before = live_bytes () in
+  within "the first" (Pipe.values_available r)
+  >>= fun _ ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>= fun () ->
+  let more = live_bytes () - before in
+  check bool (sprintf "%d bytes more in memory" more) true (more < 3_000_000);
+  within "the others" (Pipe.read_exactly r ~num_values:count)
+  >>| fun got ->
+  let is_whole m = String.length m = size in
+  check
+    bool
+    "all of them"
+    true
+    (match got with
+     | `Exactly q -> Queue.for_all q ~f:is_whole
+     | `Fewer _ | `Eof -> false);
+  Fastws_async.close conn
+;;
+
+let of_fd bytes =
+  Unix.pipe (Info.of_string "from the peer")
+  >>| fun (`Reader from_peer, `Writer peer_out) ->
+  Writer.write (Writer.create peer_out) bytes;
+  Async_uri.Chunk_reader.of_reader (Reader.create from_peer)
+;;
+
+let of_strings bytes =
+  let strings, from_peer = Pipe.create () in
+  Pipe.write_without_pushback from_peer bytes;
+  return (Async_uri.Chunk_reader.of_string_pipe strings)
+;;
+
 (* A server whose every byte the test chooses. [answer] gets the 101 this client
    expects; the deferred is what the client sent after its request, up to its
    end of file. *)
@@ -1089,6 +1156,11 @@ let () =
            ; test_case "nobody to refuse" `Quick nobody_to_refuse
            ; test_case "slow handshake" `Quick slow_handshake
            ; test_case "compressed echo" `Quick compressed_echo
+           ; test_case "large messages wait" `Quick (large_messages_wait of_fd)
+           ; test_case
+               "large messages wait, over strings"
+               `Quick
+               (large_messages_wait of_strings)
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
            ; test_case "slow authorization" `Quick slow_authorization
            ; test_case "an answer that cannot be written" `Quick unwritable_answer
