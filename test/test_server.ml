@@ -14,15 +14,11 @@ let payload (f : Fastws.Frame.t) = f.payload
 let echo_server ?protocol () =
   let targets = ref [] in
   let closed = Ivar.create () in
-  Fastws_async.Server.serve
-    ?protocol
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
-    (fun _addr request conn ->
-       targets := request.target :: !targets;
-       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn)
-       >>| fun () -> Ivar.fill_if_empty closed ())
+  Fastws_async.Server.serve ?protocol Tcp.Where_to_listen.of_port_chosen_by_os payload
+    text (fun _addr request conn ->
+    targets := request.target :: !targets;
+    Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn)
+    >>| fun () -> Ivar.fill_if_empty closed ())
   >>| fun server -> server, targets, closed
 ;;
 
@@ -36,10 +32,7 @@ let url server path =
    neither. *)
 let transport_is_kept () =
   let server_side = Ivar.create () in
-  Fastws_async.Server.serve
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
+  Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload text
     (fun _addr _request conn ->
        Ivar.fill_if_empty server_side (Option.is_some (Fastws_async.transport conn));
        Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
@@ -51,9 +44,7 @@ let transport_is_kept () =
    | None -> fail "a client connection keeps its socket"
    | Some { socket; tls } ->
      let peer = Socket.getpeername socket in
-     check
-       int
-       "the socket is the one connected to the server"
+     check int "the socket is the one connected to the server"
        (Tcp.Server.listening_on server)
        (Socket.Address.Inet.port peer);
      check bool "plain TCP has no TLS info" true (Option.is_none tls));
@@ -66,10 +57,7 @@ let transport_is_kept () =
   check bool "an accepted connection has none" false has_transport;
   let r, w = Pipe.create () in
   let w' = Pipe.create_writer (fun _ -> Deferred.unit) in
-  check
-    bool
-    "of_pipes without a transport"
-    true
+  check bool "of_pipes without a transport" true
     (Option.is_none (Fastws_async.transport (Fastws_async.of_pipes r w')));
   Pipe.close w;
   Pipe.close (Fastws_async.w conn);
@@ -86,10 +74,7 @@ let echo_round_trip () =
   >>= fun () ->
   Pipe.read (Fastws_async.r conn)
   >>= fun reply ->
-  check
-    (option string)
-    "echoed"
-    (Some "hello")
+  check (option string) "echoed" (Some "hello")
     (match reply with
      | `Ok s -> Some s
      | `Eof -> None);
@@ -97,10 +82,7 @@ let echo_round_trip () =
   Pipe.close (Fastws_async.w conn);
   Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) (Ivar.read closed)
   >>= fun r ->
-  check
-    bool
-    "a client close ends the server's handler"
-    true
+  check bool "a client close ends the server's handler" true
     (match r with
      | `Result () -> true
      | `Timeout -> false);
@@ -140,10 +122,7 @@ let subprotocol () =
   >>= fun () ->
   Pipe.read (Fastws_async.r conn)
   >>= fun reply ->
-  check
-    bool
-    "a negotiated connection works"
-    true
+  check bool "a negotiated connection works" true
     (match reply with
      | `Ok "ok" -> true
      | _ -> false);
@@ -176,9 +155,7 @@ let upgrade ?(version = "13") ?(key = "dGhlIHNhbXBsZSBub25jZQ==") ?(extra = "") 
      Sec-WebSocket-Key: %s\r\n\
      Sec-WebSocket-Version: %s\r\n\
      %s\r\n"
-    key
-    version
-    extra
+     key version extra
 ;;
 
 let has lines l = List.mem lines l ~equal:String.equal
@@ -190,10 +167,7 @@ let rfc_accept_proof () =
   raw_exchange server (upgrade ())
   >>= fun lines ->
   check bool "101" true (has lines "HTTP/1.1 101 Switching Protocols");
-  check
-    bool
-    "the RFC's accept proof"
-    true
+  check bool "the RFC's accept proof" true
     (has lines "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
   Tcp.Server.close server
 ;;
@@ -213,10 +187,7 @@ let refusals () =
   check bool "a short key is a 400" true (has lines "HTTP/1.1 400 Bad Request");
   raw_exchange server (upgrade ~extra:"Sec-WebSocket-Protocol: chat, superchat\r\n" ())
   >>= fun lines ->
-  check
-    bool
-    "the chosen subprotocol is announced"
-    true
+  check bool "the chosen subprotocol is announced" true
     (has lines "Sec-WebSocket-Protocol: chat");
   Tcp.Server.close server
 ;;
@@ -247,16 +218,12 @@ let pong_is_unmasked () =
     String.mapi "hi" ~f:(fun i c ->
       Char.of_int_exn (Char.to_int c lxor Char.to_int key.[i % 4]))
   in
-  Writer.write
-    w
+  Writer.write w
     (String.of_char_list [ '\x89'; Char.of_int_exn (0x80 lor 2) ] ^ key ^ masked);
   let buf = Bytes.create 4 in
   Reader.really_read r buf
   >>= fun result ->
-  check
-    bool
-    "a full pong frame"
-    true
+  check bool "a full pong frame" true
     (match result with
      | `Ok -> true
      | `Eof _ -> false);
@@ -279,20 +246,13 @@ let read_error_ends_the_pipe () =
   let failures = ref 0 in
   Monitor.detach_and_iter_errors monitor ~f:(fun _ -> incr failures);
   let conn =
-    Fastws_async.of_initialized
-      ~monitor
+    Fastws_async.of_initialized ~monitor
       (Async_uri.Chunk_reader.of_reader reader)
-      writer
-      (Httpun.Headers.of_list [])
-      payload
-      text
+      writer (Httpun.Headers.of_list []) payload text
   in
   Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read (Fastws_async.r conn))
   >>= fun r ->
-  check
-    bool
-    "the frame pipe ends at once"
-    true
+  check bool "the frame pipe ends at once" true
     (match r with
      | `Result `Eof -> true
      | `Result (`Ok _) | `Timeout -> false);
@@ -323,14 +283,10 @@ let authorization () =
     | Some "https://good.example" -> Deferred.Or_error.ok_unit
     | _ -> Deferred.Or_error.error_string "origin"
   in
-  Fastws_async.Server.serve
-    ~authorize
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
-    (fun _ _ _ ->
-       incr handled;
-       Deferred.unit)
+  Fastws_async.Server.serve ~authorize Tcp.Where_to_listen.of_port_chosen_by_os payload
+    text (fun _ _ _ ->
+    incr handled;
+    Deferred.unit)
   >>= fun server ->
   status server (upgrade ~extra:"Origin: https://evil.example\r\n" ())
   >>= fun evil ->
@@ -349,8 +305,7 @@ let bad_heads () =
     status server request >>| check string what "HTTP/1.1 400 Bad Request"
   in
   let with_ extra = upgrade ~extra () in
-  Deferred.List.iter
-    ~how:`Sequential
+  Deferred.List.iter ~how:`Sequential
     [ "two hosts", with_ "Host: other\r\n"
     ; "two keys", with_ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
     ; "a bare CR, to be repeated", with_ "Sec-WebSocket-Protocol: a\rX-Injected: 1\r\n"
@@ -359,9 +314,7 @@ let bad_heads () =
     ; "no target", String.substr_replace_first (upgrade ()) ~pattern:"/chat" ~with_:""
     ; "too large", with_ (sprintf "X: %s\r\n" (String.make 17_000 'x'))
     ; ( "no host"
-      , String.substr_replace_all
-          (upgrade ())
-          ~pattern:"Host: server.example.com\r\n"
+      , String.substr_replace_all (upgrade ()) ~pattern:"Host: server.example.com\r\n"
           ~with_:"" )
     ]
     ~f:(fun (what, request) -> refused what request)
@@ -396,12 +349,8 @@ let nobody_to_refuse () =
 ;;
 
 let slow_handshake () =
-  Fastws_async.Server.serve
-    ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
-    (fun _ _ _ -> Deferred.unit)
+  Fastws_async.Server.serve ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
+    Tcp.Where_to_listen.of_port_chosen_by_os payload text (fun _ _ _ -> Deferred.unit)
   >>= fun server ->
   within "the refusal" (status server "GET / HTTP/1.1\r\nHost:")
   >>= fun line ->
@@ -410,18 +359,11 @@ let slow_handshake () =
 ;;
 
 let compressed_echo () =
-  Fastws_async.Server.serve
-    ~deflate:true
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
-    (fun _ (request : Fastws_async.Server.request) conn ->
-       check
-         (option string)
-         "offered by default"
-         (Some "permessage-deflate")
-         (Httpun.Headers.get request.headers "sec-websocket-extensions");
-       Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
+  Fastws_async.Server.serve ~deflate:true Tcp.Where_to_listen.of_port_chosen_by_os payload
+    text (fun _ (request : Fastws_async.Server.request) conn ->
+    check (option string) "offered by default" (Some "permessage-deflate")
+      (Httpun.Headers.get request.headers "sec-websocket-extensions");
+    Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
   >>= fun server ->
   Fastws_async.connect_or_error payload text (url server "/")
   >>| Or_error.ok_exn
@@ -463,13 +405,9 @@ let large_messages_wait reader () =
   Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
   >>= fun (writer, _) ->
   let conn =
-    Fastws_async.of_initialized
-      ~max_message_size:size
-      reader
-      writer
+    Fastws_async.of_initialized ~max_message_size:size reader writer
       (Httpun.Headers.of_list [ "Sec-WebSocket-Extensions", "permessage-deflate" ])
-      payload
-      text
+      payload text
   in
   let r = Fastws_async.r conn in
   let before = live_bytes () in
@@ -482,10 +420,7 @@ let large_messages_wait reader () =
   within "the others" (Pipe.read_exactly r ~num_values:count)
   >>| fun got ->
   let is_whole m = String.length m = size in
-  check
-    bool
-    "all of them"
-    true
+  check bool "all of them" true
     (match got with
      | `Exactly q -> Queue.for_all q ~f:is_whole
      | `Fewer _ | `Eof -> false);
@@ -510,9 +445,7 @@ let of_strings bytes =
    end of file. *)
 let raw_server ?(read = Reader.contents) answer =
   let ended = Ivar.create () in
-  Tcp.Server.create
-    ~on_handler_error:`Raise
-    Tcp.Where_to_listen.of_port_chosen_by_os
+  Tcp.Server.create ~on_handler_error:`Raise Tcp.Where_to_listen.of_port_chosen_by_os
     (fun _ r w ->
        let rec key acc =
          Reader.read_line r
@@ -526,8 +459,7 @@ let raw_server ?(read = Reader.contents) answer =
        in
        key ""
        >>= fun key ->
-       answer
-         w
+       answer w
          (sprintf
             "HTTP/1.1 101 Switching Protocols\r\n\
              Upgrade: websocket\r\n\
@@ -564,8 +496,7 @@ let split_answer () =
 (* Whether a client takes this answer to its offer of compression. *)
 let takes_compression ?extensions value =
   raw_server (fun w answer ->
-    Writer.write
-      w
+    Writer.write w
       (String.chop_suffix_exn answer ~suffix:"\r\n"
        ^ sprintf "Sec-WebSocket-Extensions: %s\r\n\r\n" value))
   >>= fun (server, _) ->
@@ -578,8 +509,7 @@ let takes_compression ?extensions value =
 (* The offer that counts is the one on the wire. *)
 let limited_offer () =
   let extensions = [ "permessage-deflate", None; "server_max_window_bits", Some "10" ] in
-  Deferred.List.iter
-    ~how:`Sequential
+  Deferred.List.iter ~how:`Sequential
     [ "permessage-deflate; server_max_window_bits=9", true
     ; "permessage-deflate; server_max_window_bits=10", true
     ; "permessage-deflate; server_max_window_bits=12", false
@@ -591,17 +521,14 @@ let limited_offer () =
 
 (* A sender that puts its lists together from parts leaves some empty. *)
 let empty_elements () =
-  Deferred.List.iter
-    ~how:`Sequential
+  Deferred.List.iter ~how:`Sequential
     [ "permessage-deflate;"; "permessage-deflate,"; ", permessage-deflate ; "; "" ]
     ~f:(fun value -> takes_compression value >>| check bool (sprintf "%S" value) true)
 ;;
 
 (* The peer accepts the TCP connection and says nothing, not even for TLS. *)
 let timeout_of_any_step () =
-  Tcp.Server.create
-    ~on_handler_error:`Raise
-    Tcp.Where_to_listen.of_port_chosen_by_os
+  Tcp.Server.create ~on_handler_error:`Raise Tcp.Where_to_listen.of_port_chosen_by_os
     (fun _ r _ -> Reader.contents r |> Deferred.ignore_m)
   >>= fun server ->
   let timeout = Time_ns.Span.of_int_ms 50 in
@@ -630,8 +557,7 @@ let host_header () =
     >>| fun head ->
     String.split_lines head |> List.find_map ~f:(String.chop_prefix ~prefix:"Host: ")
   in
-  Deferred.List.iter
-    ~how:`Sequential
+  Deferred.List.iter ~how:`Sequential
     [ "ws://x.example/", "x.example"
     ; "ws://x.example:8080/", "x.example:8080"
     ; "ws://x.example:80/", "x.example"
@@ -683,8 +609,7 @@ let caller_comes_first () =
    none leaves its socket behind. *)
 let bad_answers () =
   let timeout = Time_ns.Span.of_int_ms 200 in
-  Deferred.List.iter
-    ~how:`Parallel
+  Deferred.List.iter ~how:`Parallel
     [ ("nothing", fun _ -> "")
     ; ("half of it", fun a -> String.prefix a 40)
     ; ("junk", fun _ -> "junk\r\n\r\n")
@@ -935,10 +860,7 @@ let late_failure () =
 ;;
 
 let handler_says_goodbye () =
-  Fastws_async.Server.serve
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
+  Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload text
     (fun _ _ conn ->
        for i = 1 to 100 do
          Pipe.write_without_pushback (Fastws_async.w conn) (Int.to_string i)
@@ -946,10 +868,7 @@ let handler_says_goodbye () =
        Deferred.unit)
   >>= fun server ->
   let closed = Ivar.create () in
-  Fastws_async.connect_or_error
-    ~on_close:(Ivar.fill_exn closed)
-    payload
-    text
+  Fastws_async.connect_or_error ~on_close:(Ivar.fill_exn closed) payload text
     (url server "/")
   >>| ok_exn
   >>= fun conn ->
@@ -971,8 +890,7 @@ let sending_failure () =
   |> Fastws_async.Raw.to_or_error
   >>| ok_exn
   >>= fun conn ->
-  List.iter
-    [ "good"; "bad"; "late" ]
+  List.iter [ "good"; "bad"; "late" ]
     ~f:(Pipe.write_without_pushback (Fastws_async.w conn));
   within "the monitor" error
   >>= fun (_ : exn) ->
@@ -983,23 +901,16 @@ let sending_failure () =
 ;;
 
 let user_writes_a_close () =
-  Fastws_async.Server.serve
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    Fn.id
+  Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload Fn.id
     (fun _ _ conn ->
        let w = Fastws_async.w conn in
        Pipe.write_without_pushback w (text "one");
-       Pipe.write_without_pushback
-         w
+       Pipe.write_without_pushback w
          (Fastws.Frame.String.close ~status:(Fastws.Status.GoingAway, None) ());
        Pipe.closed w)
   >>= fun server ->
   let closed = Ivar.create () in
-  Fastws_async.connect_or_error
-    ~on_close:(Ivar.fill_exn closed)
-    payload
-    text
+  Fastws_async.connect_or_error ~on_close:(Ivar.fill_exn closed) payload text
     (url server "/")
   >>| ok_exn
   >>= fun conn ->
@@ -1015,10 +926,7 @@ let user_writes_a_close () =
 (* The handler above ends when [w] closes, not when the peer has answered. *)
 let user_close_ends_the_writer () =
   let ended = Ivar.create () in
-  Fastws_async.Server.serve
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    Fn.id
+  Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload Fn.id
     (fun _ _ conn ->
        let w = Fastws_async.w conn in
        Pipe.write_without_pushback w (Fastws.Frame.String.close ());
@@ -1036,10 +944,7 @@ let user_close_ends_the_writer () =
 (* The peer broke the protocol, and the user closes before having read what came
    first: the peer is still told why. *)
 let verdict_is_kept () =
-  Fastws_async.Server.serve
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
+  Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload text
     (fun _ _ (_ : (string, string) Fastws_async.t) ->
        Clock_ns.after (Time_ns.Span.of_int_ms 100))
   >>= fun server ->
@@ -1082,10 +987,7 @@ let over_pipes to_frame =
   let conn =
     Fastws_async.of_initialized
       (Async_uri.Chunk_reader.of_reader r)
-      (Writer.create to_peer)
-      Httpun.Headers.empty
-      payload
-      to_frame
+      (Writer.create to_peer) Httpun.Headers.empty payload to_frame
   in
   conn, r, Reader.create peer_in, Writer.create peer_out
 ;;
@@ -1150,9 +1052,7 @@ let unwritable_answer () =
   Fastws_async.Server.serve
     ~extra_headers:[ "X", "a\r\nInjected: 1" ]
     ~on_refused:(fun _ e -> Ivar.fill_if_empty refused (Error.to_string_hum e))
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
+    Tcp.Where_to_listen.of_port_chosen_by_os payload text
     (fun _ _ _ -> Deferred.unit)
   >>= fun server ->
   status server (upgrade ())
@@ -1165,12 +1065,9 @@ let unwritable_answer () =
 ;;
 
 let slow_authorization () =
-  Fastws_async.Server.serve
-    ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
+  Fastws_async.Server.serve ~handshake_timeout:(Time_ns.Span.of_int_ms 100)
     ~authorize:(fun _ -> Deferred.never ())
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    payload
-    text
+    Tcp.Where_to_listen.of_port_chosen_by_os payload text
     (fun _ _ _ -> Deferred.unit)
   >>= fun server ->
   within "the refusal" (status server (upgrade ()))
@@ -1181,8 +1078,7 @@ let slow_authorization () =
 
 let () =
   don't_wait_for
-    (Alcotest_async.run
-       "fastws_server"
+    (Alcotest_async.run "fastws_server"
        [ ( "server"
          , [ test_case "echo round trip" `Quick echo_round_trip
            ; test_case "transport is kept" `Quick transport_is_kept
@@ -1198,9 +1094,7 @@ let () =
            ; test_case "slow handshake" `Quick slow_handshake
            ; test_case "compressed echo" `Quick compressed_echo
            ; test_case "large messages wait" `Quick (large_messages_wait of_fd)
-           ; test_case
-               "large messages wait, over strings"
-               `Quick
+           ; test_case "large messages wait, over strings" `Quick
                (large_messages_wait of_strings)
            ; test_case "last messages of a handler" `Quick handler_says_goodbye
            ; test_case "slow authorization" `Quick slow_authorization
@@ -1209,9 +1103,7 @@ let () =
            ; test_case "a Close the user writes" `Quick user_writes_a_close
            ; test_case "a Close the user writes ends w" `Quick user_close_ends_the_writer
            ; test_case "a reader apart from the writer" `Quick separate_reader
-           ; test_case
-               "an invalid Close before ours is out"
-               `Quick
+           ; test_case "an invalid Close before ours is out" `Quick
                close_crosses_an_invalid_one
            ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
            ] )
@@ -1223,32 +1115,21 @@ let () =
            ; test_case "empty elements in a list" `Quick empty_elements
            ; test_case "the Host header" `Quick host_header
            ; test_case "a timeout at any step" `Quick timeout_of_any_step
-           ; test_case
-               "closing w flushes"
-               `Quick
+           ; test_case "closing w flushes" `Quick
                (close_flushes ~read:until_close (fun c -> Pipe.close (Fastws_async.w c)))
-           ; test_case
-               "closing r flushes"
-               `Quick
+           ; test_case "closing r flushes" `Quick
                (close_flushes ~read:until_close (fun c ->
                   Pipe.close_read (Fastws_async.r c)))
            ; test_case
                ~timeout:(Time_float.Span.of_int_sec 10)
-               "closing both flushes, and ends without the peer's Close"
-               `Quick
+               "closing both flushes, and ends without the peer's Close" `Quick
                (close_flushes Fastws_async.close)
            ; test_case
                ~timeout:(Time_float.Span.of_int_sec 10)
-               "closing a peer that reads nothing"
-               `Quick
-               peer_reads_nothing
-           ; test_case
-               "unread messages, then a Close"
-               `Quick
+               "closing a peer that reads nothing" `Quick peer_reads_nothing
+           ; test_case "unread messages, then a Close" `Quick
                (unread_messages_survive `Close)
-           ; test_case
-               "unread messages, then a hang-up"
-               `Quick
+           ; test_case "unread messages, then a hang-up" `Quick
                (unread_messages_survive `Eof)
            ; test_case "a Close, then the end of the peer's side" `Quick peer_half_closes
            ; test_case "our own close is not reported" `Quick own_close_is_not_reported

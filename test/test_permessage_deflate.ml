@@ -114,15 +114,9 @@ let limits () =
   check bool "a thousandfold" true (String.length bomb < 2_000);
   let bounded max_size = decompress ~max_size (create `Client []) bomb |> String.length in
   check int "at the limit" 1_000_000 (bounded 1_000_000);
-  check
-    string
-    "over it"
-    "<too big>"
+  check string "over it" "<too big>"
     (decompress ~max_size:999_999 (create `Client []) bomb);
-  check
-    string
-    "not deflate"
-    "<corrupt>"
+  check string "not deflate" "<corrupt>"
     (decompress (create `Client []) "\xff\xff\xff\xff")
 ;;
 
@@ -159,14 +153,12 @@ let negotiation () =
   accepts "something else" [ "x-webkit-deflate-frame", [] ] None;
   accepts "the plain offer" [ name, [] ] (Some []);
   accepts "an unknown parameter" [ name, [ "x", None ] ] None;
-  accepts
-    "a parameter twice"
+  accepts "a parameter twice"
     [ name, [ "server_no_context_takeover", None; "server_no_context_takeover", None ] ]
     None;
   accepts "a window out of range" [ name, [ "server_max_window_bits", Some "16" ] ] None;
   accepts "a window zlib cannot do" [ name, [ "server_max_window_bits", Some "8" ] ] None;
-  accepts
-    "the first that can be met"
+  accepts "the first that can be met"
     [ name, [ "server_max_window_bits", Some "8" ]; name, [] ]
     (Some []);
   let refused what p =
@@ -174,8 +166,7 @@ let negotiation () =
   in
   refused "an unknown answer" [ "x", None ];
   refused "an answer out of range" [ "server_max_window_bits", Some "99" ];
-  refused
-    "an answer twice"
+  refused "an answer twice"
     [ "server_max_window_bits", Some "9"; "server_max_window_bits", Some "9" ]
 ;;
 
@@ -220,17 +211,13 @@ let promised_window () =
     |> size
   in
   check int "no word of it in the answer" limited (after ~offer:promise []);
-  check
-    int
-    "a larger one in the answer"
-    limited
+  check int "a larger one in the answer" limited
     (after ~offer:promise [ "client_max_window_bits", Some "15" ]);
   check int "the server's own idea" limited (after ~offer:[] promise)
 ;;
 
 let () =
-  run
-    "permessage-deflate"
+  run "permessage-deflate"
     [ "round trip", round_trips
     ; ( "RFC 7692"
       , [ test_case "examples" `Quick rfc_examples

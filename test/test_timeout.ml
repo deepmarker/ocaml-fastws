@@ -19,9 +19,7 @@ let test_timeout_closes_connection () =
   let late_errors = ref 0 in
   let monitor = Monitor.create ~name:"timed-out connections" () in
   Monitor.detach_and_iter_errors monitor ~f:(fun _ -> incr late_errors);
-  Tcp.Server.create
-    ~on_handler_error:`Raise
-    Tcp.Where_to_listen.of_port_chosen_by_os
+  Tcp.Server.create ~on_handler_error:`Raise Tcp.Where_to_listen.of_port_chosen_by_os
     (fun _address reader _writer ->
        incr active;
        drain reader active)
@@ -38,11 +36,8 @@ let test_timeout_closes_connection () =
   let leaked = !active in
   if leaked <> 0 || !late_errors <> 0
   then
-    failwithf
-      "%d timed-out connections remained open (%d late errors)"
-      leaked
-      !late_errors
-      ()
+    failwithf "%d timed-out connections remained open (%d late errors)" leaked
+      !late_errors ()
   else Tcp.Server.close server
 ;;
 

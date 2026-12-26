@@ -102,13 +102,9 @@ let close_callback () =
   let peer_reader = Reader.create peer_input in
   let received = Ivar.create () in
   let conn =
-    Fastws_async.of_initialized
-      ~on_close:(Ivar.fill_if_empty received)
+    Fastws_async.of_initialized ~on_close:(Ivar.fill_if_empty received)
       (Async_uri.Chunk_reader.of_reader client_reader)
-      client_writer
-      Httpun.Headers.empty
-      Fn.id
-      Fn.id
+      client_writer Httpun.Headers.empty Fn.id Fn.id
   in
   let r = Fastws_async.r conn
   and w = Fastws_async.w conn in
@@ -140,8 +136,7 @@ let close_callback () =
 ;;
 
 let main () =
-  Alcotest_async.run
-    "fastws-async"
+  Alcotest_async.run "fastws-async"
     [ "async", async
     ; "close", [ Alcotest_async.test_case "callback" `Quick close_callback ]
     ]
