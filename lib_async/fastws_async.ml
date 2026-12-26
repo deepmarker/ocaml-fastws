@@ -453,7 +453,7 @@ let with_connection'
 ;;
 
 let of_frame_s { Frame.payload; _ } = payload
-let to_frame_s msg = Frame.String.textf "%s" msg
+let to_frame_s = Frame.String.text
 
 let connect_or_result
       ?src
