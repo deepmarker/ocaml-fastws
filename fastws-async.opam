@@ -13,7 +13,7 @@ depends: [
   "fastws" {= version}
   "httpun"
   "digestif"
-  "camlzip"
+  "camlzip" {>= "1.12"}
   "uri-sexp"
   "core"
   "core_unix"

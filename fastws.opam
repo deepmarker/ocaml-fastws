@@ -10,7 +10,7 @@ doc: "https://deepmarker.github.io/fastws"
 bug-reports: "https://github.com/deepmarker/ocaml-fastws/issues"
 depends: [
   "dune" {>= "3.17"}
-  "ocaml"
+  "ocaml" {>= "4.14"}
   "sexplib"
   "ppx_sexp_conv"
   "faraday"
