@@ -321,7 +321,8 @@ let receive_all t decoder r =
   Monitor.try_with ~rest:`Log read
   >>> fun result ->
   Result.iter_error result ~f:(fun exn ->
-    Logs.debug ~src:t.sender.src (fun m -> m "read failed: %a" Exn.pp exn));
+    Logs.debug ~src:t.sender.src (fun m -> m "read failed: %a" Exn.pp exn);
+    if not (has_ended t) then Option.iter t.monitor ~f:(fun m -> Monitor.send_exn m exn));
   if not (has_ended t) then finish t
 ;;
 

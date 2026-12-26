@@ -275,8 +275,12 @@ let read_error_ends_the_pipe () =
   >>= fun reader ->
   Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
   >>= fun (writer, _) ->
+  let monitor = Monitor.create () in
+  let failures = ref 0 in
+  Monitor.detach_and_iter_errors monitor ~f:(fun _ -> incr failures);
   let conn =
     Fastws_async.of_initialized
+      ~monitor
       (Async_uri.Chunk_reader.of_reader reader)
       writer
       (Httpun.Headers.of_list [])
@@ -284,14 +288,16 @@ let read_error_ends_the_pipe () =
       text
   in
   Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read (Fastws_async.r conn))
-  >>| fun r ->
+  >>= fun r ->
   check
     bool
     "the frame pipe ends at once"
     true
     (match r with
      | `Result `Eof -> true
-     | `Result (`Ok _) | `Timeout -> false)
+     | `Result (`Ok _) | `Timeout -> false);
+  Scheduler.yield_until_no_jobs_remain ()
+  >>| fun () -> check int "and the monitor is told, once" 1 !failures
 ;;
 
 let within ?(sec = 3) what d =
