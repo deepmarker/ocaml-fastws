@@ -47,6 +47,19 @@ let is_over t = Ivar.is_full t.over
    that does not read, or does not answer, must not keep the connection. *)
 let close_timeout = Time_ns.Span.of_int_sec 5
 
+(* [close_timeout] after [from_user] closes, unless the socket is closed by then: a
+   timer keeps all that waits for it, here the connection and the functions the
+   user gave. *)
+let start_deadline ~from_user writer =
+  let too_late = Ivar.create () in
+  let start () =
+    let timer = Clock_ns.Event.run_after close_timeout (Ivar.fill_exn too_late) () in
+    upon (Writer.close_finished writer) (Clock_ns.Event.abort_if_possible timer)
+  in
+  upon (Pipe.closed from_user) start;
+  Ivar.read too_late
+;;
+
 (* The end, whatever the reason. The user still reads what [to_user] holds, and
    what was written still goes out. *)
 let finish t =
@@ -127,9 +140,19 @@ let heartbeat t span =
     send t.sender (Frame.String.ping (now_str ()));
     flushed t.sender
   in
-  let start = Time_ns.(add (now ()) span) in
+  (* The first call comes at once, and sends nothing. With [~start] instead, [stop]
+     would only count from the first ping on, and the timer would keep until then a
+     connection that ended before. *)
+  let is_first = ref true in
+  let tick () =
+    if !is_first
+    then (
+      is_first := false;
+      Deferred.unit)
+    else write_ping ()
+  in
   let stop = Ivar.read t.over in
-  Clock_ns.run_at_intervals' ~continue_on_error:false ~start ~stop span write_ping
+  Clock_ns.run_at_intervals' ~continue_on_error:false ~stop span tick
 ;;
 
 let compress deflate (frame : Frame.t) =
@@ -436,7 +459,7 @@ let create
     ; of_frame
     ; to_user
     ; from_user
-    ; too_late = (Pipe.closed from_user >>= fun () -> Clock_ns.after close_timeout)
+    ; too_late = start_deadline ~from_user writer
     ; context = Scheduler.current_execution_context ()
     }
   in

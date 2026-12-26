@@ -1020,6 +1020,37 @@ let failed_flush size () =
   Writer.close peer_out
 ;;
 
+(* A connection that has ended is no more, nor what the functions given to it knew:
+   no timer waits for five seconds, or for the first ping, to forget them. *)
+let ended_is_forgotten ?hb () =
+  let known = Stdlib.Weak.create 10 in
+  let connect_once i =
+    Unix.pipe (Info.of_string "from the peer")
+    >>= fun (`Reader from_peer, `Writer peer_out) ->
+    Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+    >>= fun (writer, _) ->
+    let knows = Bytes.create 1_000 in
+    Stdlib.Weak.set known i (Some knows);
+    let conn =
+      Fastws_async.of_initialized ?hb
+        ~on_close:(fun _ -> Bytes.set knows 0 'x')
+        (Async_uri.Chunk_reader.of_reader (Reader.create from_peer))
+        writer Httpun.Headers.empty payload text
+    in
+    Unix.close peer_out
+    >>= fun () ->
+    within "the end" (Pipe.closed (Fastws_async.w conn))
+    >>= fun () -> within "the end of the writer" (Writer.close_finished writer)
+  in
+  Deferred.List.iter ~how:`Sequential (List.init 10 ~f:Fn.id) ~f:connect_once
+  >>= fun () ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 100)
+  >>| fun () ->
+  Gc.full_major ();
+  Gc.full_major ();
+  check int "still there" 0 (List.count (List.range 0 10) ~f:(Stdlib.Weak.check known))
+;;
+
 (* The end of the writer does not end such a reader. A peer that keeps its side
    open kept ours, for ever. *)
 let separate_reader () =
@@ -1136,6 +1167,9 @@ let () =
            ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
            ; test_case "a small flush that fails" `Quick (failed_flush 60_000)
            ; test_case "a large flush that fails" `Quick (failed_flush 300_000)
+           ; test_case "what has ended is forgotten" `Quick (ended_is_forgotten ?hb:None)
+           ; test_case "even before its first ping" `Quick
+               (ended_is_forgotten ~hb:(Time_ns.Span.of_int_sec 3))
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
