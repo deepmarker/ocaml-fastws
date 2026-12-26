@@ -992,6 +992,34 @@ let over_pipes to_frame =
   conn, r, Reader.create peer_in, Writer.create peer_out
 ;;
 
+(* A flush of [w] that the socket did not take whole used to count as one, when what
+   was left was too little to wait for before writing more. *)
+let failed_flush size () =
+  over_pipes text
+  >>= fun (conn, _, peer_in, peer_out) ->
+  let w = Fastws_async.w conn in
+  let flush what =
+    within what (Pipe.downstream_flushed w)
+    >>| function
+    | `Ok -> "flushed"
+    | `Reader_closed -> "closed"
+  in
+  Pipe.write_without_pushback w (String.make 64_000 'x');
+  flush "what a pipe can hold"
+  >>= fun first ->
+  check string "a pipe that is not read holds it" "flushed" first;
+  Pipe.write_without_pushback w (String.make size 'x');
+  let second = flush "the rest" in
+  Clock_ns.after (Time_ns.Span.of_int_ms 20)
+  >>= fun () ->
+  Reader.close peer_in
+  >>= fun () ->
+  second
+  >>= fun second ->
+  check string "the peer is gone with it" "closed" second;
+  Writer.close peer_out
+;;
+
 (* The end of the writer does not end such a reader. A peer that keeps its side
    open kept ours, for ever. *)
 let separate_reader () =
@@ -1106,6 +1134,8 @@ let () =
            ; test_case "an invalid Close before ours is out" `Quick
                close_crosses_an_invalid_one
            ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
+           ; test_case "a small flush that fails" `Quick (failed_flush 60_000)
+           ; test_case "a large flush that fails" `Quick (failed_flush 300_000)
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
