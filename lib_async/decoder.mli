@@ -17,7 +17,8 @@ type violation =
 (** [create role ~max_message_size] decodes what the peer of a [role] sends: a
     server's peer masks its frames, a client's does not. [deflate] is the
     permessage-deflate agreement, when there is one. A message is failed with
-    1009 once it is known to be over [max_message_size], compressed or not. *)
+    1009 once it is known to be over [max_message_size], decompressed if it was
+    compressed. *)
 val create
   :  ?deflate:Permessage_deflate.t
   -> max_message_size:int

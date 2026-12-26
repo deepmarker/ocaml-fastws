@@ -155,14 +155,18 @@ let reserved_bits =
     case (sprintf "rsv %d" rsv) ~deflate [ frame ~rsv Text "" ] [ "close 1002" ])
 ;;
 
-let bomb () =
+let compress plain =
   let t = Deflate.of_params `Server [] |> Result.ok_or_failwith in
-  Deflate.compress t (String.make 1_000_000 'a')
+  Exn.protect ~f:(fun () -> Deflate.compress t plain) ~finally:(fun () -> Deflate.close t)
 ;;
+
+let bomb () = compress (String.make 1_000_000 'a')
 
 let sizes =
   let a n = String.make n 'a' in
   let big = [ "close 1009" ] in
+  (* Two bytes more once compressed. *)
+  let ten = compress "abcdefghij" in
   [ case "at the limit" ~max_message_size:10 [ frame Text (a 10) ] [ "Text " ^ a 10 ]
   ; case "over it" ~max_message_size:10 [ frame Text (a 11) ] big
   ; case
@@ -179,6 +183,33 @@ let sizes =
       ~deflate
       [ frame ~rsv:4 Text (bomb ()) ]
       big
+  ; case
+      "at the limit, over it compressed"
+      ~max_message_size:10
+      ~deflate
+      [ frame ~rsv:4 Text ten ]
+      [ "Text abcdefghij" ]
+  ; case
+      "the same in fragments"
+      ~max_message_size:10
+      ~deflate
+      [ frame ~final:false ~rsv:4 Text (String.prefix ten 6)
+      ; frame Continuation (String.drop_prefix ten 6)
+      ]
+      [ "Text abcdefghij" ]
+  ; case
+      "over it once decompressed"
+      ~max_message_size:10
+      ~deflate
+      [ frame ~rsv:4 Text (compress "abcdefghijk") ]
+      big
+  ; case "a compressed header is enough" ~max_message_size:10 ~deflate [ "\xc1\x4d" ] big
+  ; case
+      "no limit"
+      ~max_message_size:Int.max_value
+      ~deflate
+      [ frame ~rsv:4 Text ten ]
+      [ "Text abcdefghij" ]
   ]
 ;;
 

@@ -81,9 +81,27 @@ let check_opcode t (h : Header.t) =
   | Continuation, None -> protocol_error "continuation of no message"
 ;;
 
+(* What a message may take on the wire. The limit is on the message itself: one
+   that does not compress grows a little, by a bit a byte at worst in zlib's
+   fixed blocks, and a few bytes a flush. [decompress] holds it to the exact
+   limit; this one only bounds what is buffered until then. *)
+let max_wire_size t ~compressed =
+  let max = t.max_message_size in
+  if not compressed
+  then max
+  else if max > Int.max_value / 2
+  then Int.max_value
+  else max + (max / 4) + 64
+;;
+
 let check_size t (h : Header.t) =
-  let filled = Option.value_map t.message ~default:0 ~f:(fun m -> m.filled) in
-  if h.length > t.max_message_size - filled && not (Opcode.is_control h.opcode)
+  let first, filled =
+    match t.message with
+    | Some message -> message.first, message.filled
+    | None -> h, 0
+  in
+  let max = max_wire_size t ~compressed:(is_compressed first) in
+  if h.length > max - filled && not (Opcode.is_control h.opcode)
   then violation MessageTooBig "message too big"
   else Ok ()
 ;;
