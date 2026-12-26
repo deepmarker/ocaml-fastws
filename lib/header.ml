@@ -92,7 +92,7 @@ let parse ?(pos = 0) ?len buf =
     | Some len -> len
     | None -> length buf - pos
   in
-  if pos < 0 || len < 2 || pos + len > length buf
+  if pos < 0 || len < 2 || len > length buf - pos
   then invalid_arg (Printf.sprintf "parse: pos = %d, len = %d" pos len);
   parse_aux buf pos len
 ;;
