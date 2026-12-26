@@ -47,6 +47,8 @@ Fixed:
 - The reason of a Close frame that we send is cut to the 123 bytes it can have.
 - An exception raised by the function that makes a frame went to whoever had made
   the connection. It goes to `?monitor`, as for the function that takes one.
+- What a peer sent right behind the handshake reached the functions given to a
+  connection before the connection reached its caller.
 - `permessage-deflate`: an empty message, repeated, broke the compression
   context; a final deflate block was an error; a message that did not end as
   the RFC wants broke the next one.
