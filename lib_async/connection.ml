@@ -450,9 +450,10 @@ let create
   close_reader_last t reader;
   link_pipes t ~r ~w;
   send_all t ~to_frame;
-  (* Not before the caller has the connection: the functions given may be about
-     it. *)
-  upon Deferred.unit (fun () -> receive_all t decoder reader);
+  (* The functions given may be about the connection. By the next cycle the caller
+     has it, short of a program too busy to finish this one: waiting for that too
+     could take as long as it is busy. *)
+  upon (Scheduler.yield ()) (fun () -> receive_all t decoder reader);
   (* Neither side uses it once the connection is over. *)
   upon (Ivar.read t.over) (fun () -> Option.iter deflate ~f:Permessage_deflate.close);
   r, w

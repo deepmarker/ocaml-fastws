@@ -638,6 +638,41 @@ let host_header () =
       host_for (Uri.of_string uri) >>| check (option string) uri (Some expected))
 ;;
 
+(* What the peer sends right behind its answer reaches the functions given after the
+   connection has reached its caller, whichever way it was made. *)
+let caller_comes_first () =
+  raw_server (fun w answer -> Writer.write w (answer ^ "\x81\x01m\x88\x00"))
+  >>= fun (server, _) ->
+  let url = url server "/" in
+  let timeout = Time_ns.Span.of_int_sec 2 in
+  let check_with what connect =
+    let called = ref false in
+    let of_frame frame =
+      called := true;
+      payload frame
+    in
+    connect ~of_frame ~on_close:(fun _ -> called := true)
+    >>= fun conn ->
+    check bool what false !called;
+    within what (Pipe.to_list (Fastws_async.r conn))
+    >>| fun got -> check (list string) what [ "m" ] got
+  in
+  let ok_exn result = Result.map_error result ~f:Fastws_async.Raw.to_error |> ok_exn in
+  check_with "connect" (fun ~of_frame ~on_close ->
+    Async_uri.Chunked.connect url
+    >>= fun { r; w; _ } -> Fastws_async.connect ~on_close url r w of_frame text >>| ok_exn)
+  >>= fun () ->
+  check_with "connect_or_result" (fun ~of_frame ~on_close ->
+    Fastws_async.connect_or_result ~on_close of_frame text url >>| ok_exn)
+  >>= fun () ->
+  check_with "with a timeout" (fun ~of_frame ~on_close ->
+    Fastws_async.connect_or_result ~timeout ~on_close of_frame text url >>| ok_exn)
+  >>= fun () ->
+  check_with "connect_or_error" (fun ~of_frame ~on_close ->
+    Fastws_async.connect_or_error ~timeout ~on_close of_frame text url >>| Or_error.ok_exn)
+  >>= fun () -> Tcp.Server.close server
+;;
+
 (* What a client may get instead of an answer. All are errors, none raises, and
    none leaves its socket behind. *)
 let bad_answers () =
@@ -1177,6 +1212,7 @@ let () =
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
            ; test_case "bad answers" `Quick bad_answers
+           ; test_case "the caller comes first" `Quick caller_comes_first
            ; test_case "compression offered with a limit" `Quick limited_offer
            ; test_case "empty elements in a list" `Quick empty_elements
            ; test_case "the Host header" `Quick host_header

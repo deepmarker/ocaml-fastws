@@ -61,6 +61,10 @@ val close : (_, _) t -> unit
 
     These are the optional arguments the functions below have in common.
 
+    A function given here may be called before the connection has reached its
+    caller, as the first messages can come right behind the handshake. It takes a
+    busy program, but do not count on the order.
+
     [max_message_size], 100 MiB by default, is the largest message the peer may
     send, all its fragments together and once decompressed. The connection is
     closed with 1009 as soon as one is known to be larger. A message takes up to
