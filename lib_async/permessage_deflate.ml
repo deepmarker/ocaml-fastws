@@ -202,7 +202,9 @@ let end_stream stream end_ =
 
 let close t =
   end_stream t.inflate Zlib.inflate_end;
-  end_stream t.deflate Zlib.deflate_end
+  end_stream t.deflate Zlib.deflate_end;
+  t.output <- Bytes.create 0;
+  t.filled <- 0
 ;;
 
 (* One output buffer serves every message of the connection. It starts small,

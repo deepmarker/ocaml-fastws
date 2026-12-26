@@ -131,7 +131,8 @@ let open_frame t (header : Header.t) =
 
 (* A header is believed up to this length. Past it, memory follows the bytes
    that did arrive: a header of ten bytes must not reserve the largest
-   message. *)
+   message. Up to it, what a false one reserves is only addresses: the system
+   gives the memory as it is written to. *)
 let believed_length = 4 * 1024 * 1024
 
 (* Room for [extra] more bytes. The buffer ends up exactly as long as a message
@@ -262,7 +263,16 @@ and decode_payload t frame buf ~start ~pos ~stop ~f =
     | Ok () -> decode t buf ~start ~pos ~stop ~f)
 ;;
 
+let forget_message t =
+  t.message <- None;
+  t.frame <- None
+;;
+
+(* The connection of a peer that broke the protocol lives on for a while, to say
+   so. What it had sent of a message does not. *)
 let feed t buf ~pos ~len ~f =
   t.given <- 0;
-  decode t buf ~start:pos ~pos ~stop:(pos + len) ~f
+  let result = decode t buf ~start:pos ~pos ~stop:(pos + len) ~f in
+  if Result.is_error result then forget_message t;
+  result
 ;;
