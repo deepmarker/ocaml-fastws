@@ -50,8 +50,7 @@ let case ?deflate ?max_message_size ?role name frames expected =
     List.iter
       [ String.length bytes; 1; 3; 7 ]
       ~f:(fun chunk ->
-        check
-          (list string)
+        check (list string)
           (sprintf "in chunks of %d" chunk)
           expected
           (decode ?deflate ?max_message_size ?role ~chunk bytes))
@@ -65,31 +64,25 @@ let messages =
   let text = frame Text in
   [ case "two messages" [ text "a"; frame Binary "\255" ] [ "Text a"; "Binary \255" ]
   ; case "empty" [ text "" ] [ "Text " ]
-  ; case
-      "fragments"
+  ; case "fragments"
       [ frame ~final:false Text "he"
       ; frame ~final:false Continuation ""
       ; frame Continuation "llo"
       ]
       [ "Text hello" ]
-  ; case
-      "a ping between fragments"
+  ; case "a ping between fragments"
       [ frame ~final:false Text "a"; frame Ping "hb"; frame Continuation "b" ]
       [ "Ping hb"; "Text ab" ]
-  ; case
-      "a close with a reason between fragments"
+  ; case "a close with a reason between fragments"
       [ frame ~final:false Binary "a"
       ; frame Close "\003\232full"
       ; frame Continuation "b"
       ]
       [ "Close \003\232full"; "Binary ab" ]
-  ; case
-      "masked, to a server"
-      ~role:`Server
+  ; case "masked, to a server" ~role:`Server
       [ frame ~mask:key Text "hello" ]
       [ "Text hello" ]
-  ; case
-      "a character over two fragments"
+  ; case "a character over two fragments"
       [ frame ~final:false Text "\xe2\x82"; frame Continuation "\xac" ]
       [ "Text \xe2\x82\xac" ]
   ; case "16-bit length" [ text (String.make 300 'x') ] [ "Text " ^ String.make 300 'x' ]
@@ -106,8 +99,7 @@ let violations =
   ; case "a ping of 126 bytes" [ frame Ping (String.make 126 'a') ] bad
   ; case "a reserved opcode" [ frame (Nonctrl 3) "" ] bad
   ; case "a reserved control opcode" [ frame (Ctrl 11) "" ] bad
-  ; case
-      "what came before still counts"
+  ; case "what came before still counts"
       [ frame Text "a"; frame Continuation "" ]
       ("Text a" :: bad)
   ; case "invalid UTF-8" [ frame Text "a\xff" ] [ "close 1007" ]
@@ -120,10 +112,7 @@ let violations =
    that a peer may never send (Autobahn 6.4). *)
 let fails_fast () =
   let whole = frame Text ("\xff" ^ String.make 100 'a') in
-  check
-    (list string)
-    "after the first bytes"
-    [ "close 1007" ]
+  check (list string) "after the first bytes" [ "close 1007" ]
     (decode ~chunk:3 (String.prefix whole 3))
 ;;
 
@@ -149,23 +138,17 @@ let deflate = []
 
 let reserved_bits =
   let hello = "\xf2\x48\xcd\xc9\xc9\x07\x00" in
-  [ case
-      "rsv1 is compression, once agreed"
-      ~deflate
+  [ case "rsv1 is compression, once agreed" ~deflate
       [ frame ~rsv:4 Text hello ]
       [ "Text Hello" ]
-  ; case
-      "and only on the first fragment"
-      ~deflate
+  ; case "and only on the first fragment" ~deflate
       [ frame ~final:false ~rsv:4 Text "\xf2\x48\xcd"
       ; frame Continuation "\xc9\xc9\x07\x00"
       ]
       [ "Text Hello" ]
   ; case "not agreed" [ frame ~rsv:4 Text hello ] [ "close 1002" ]
   ; case "on a ping" ~deflate [ frame ~rsv:4 Ping "" ] [ "close 1002" ]
-  ; case
-      "on a continuation"
-      ~deflate
+  ; case "on a continuation" ~deflate
       [ frame ~final:false Text "a"; frame ~rsv:4 Continuation "b" ]
       [ "close 1002" ]
   ; case "corrupt" ~deflate [ frame ~rsv:4 Text "\xff\xff\xff" ] [ "close 1007" ]
@@ -188,45 +171,28 @@ let sizes =
   let ten = compress "abcdefghij" in
   [ case "at the limit" ~max_message_size:10 [ frame Text (a 10) ] [ "Text " ^ a 10 ]
   ; case "over it" ~max_message_size:10 [ frame Text (a 11) ] big
-  ; case
-      "over it in fragments"
-      ~max_message_size:10
+  ; case "over it in fragments" ~max_message_size:10
       [ frame ~final:false Text (a 6); frame Continuation (a 6) ]
       big
   ; case "a header is enough" [ "\x82\x7f\x00\x00\x00\x10\x00\x00\x00\x00" ] big
   ; case "a negative length" [ "\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xff" ] big
   ; case "2^62" [ "\x82\x7f\x40\x00\x00\x00\x00\x00\x00\x00" ] big
-  ; case
-      "a zip bomb"
-      ~max_message_size:10_000
-      ~deflate
+  ; case "a zip bomb" ~max_message_size:10_000 ~deflate
       [ frame ~rsv:4 Text (bomb ()) ]
       big
-  ; case
-      "at the limit, over it compressed"
-      ~max_message_size:10
-      ~deflate
+  ; case "at the limit, over it compressed" ~max_message_size:10 ~deflate
       [ frame ~rsv:4 Text ten ]
       [ "Text abcdefghij" ]
-  ; case
-      "the same in fragments"
-      ~max_message_size:10
-      ~deflate
+  ; case "the same in fragments" ~max_message_size:10 ~deflate
       [ frame ~final:false ~rsv:4 Text (String.prefix ten 6)
       ; frame Continuation (String.drop_prefix ten 6)
       ]
       [ "Text abcdefghij" ]
-  ; case
-      "over it once decompressed"
-      ~max_message_size:10
-      ~deflate
+  ; case "over it once decompressed" ~max_message_size:10 ~deflate
       [ frame ~rsv:4 Text (compress "abcdefghijk") ]
       big
   ; case "a compressed header is enough" ~max_message_size:10 ~deflate [ "\xc1\x4d" ] big
-  ; case
-      "no limit"
-      ~max_message_size:Int.max_value
-      ~deflate
+  ; case "no limit" ~max_message_size:Int.max_value ~deflate
       [ frame ~rsv:4 Text ten ]
       [ "Text abcdefghij" ]
   ]
@@ -328,10 +294,7 @@ let keys_differ () =
 let logs_are_escaped () =
   let text = "é\n[ERROR] x\027[2K, or \xc2\x9b2K" in
   let shown = Format.asprintf "%a" Frame.pp (Frame.String.text text) in
-  check
-    bool
-    "no control character"
-    false
+  check bool "no control character" false
     (String.exists shown ~f:(fun c -> Char.(c < ' ')));
   check bool "none in two bytes" false (String.is_substring shown ~substring:"\xc2\x9b");
   check bool "text as it is" true (String.is_substring shown ~substring:"é")
@@ -352,8 +315,7 @@ let long_logs_are_cut () =
 ;;
 
 let () =
-  run
-    "fastws decoder"
+  run "fastws decoder"
     [ "messages", messages
     ; ( "violations"
       , test_case "fails fast" `Quick fails_fast

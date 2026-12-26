@@ -68,8 +68,7 @@ let roundtrip ?mask descr frames () =
   check int "roundtrip list size" (List.length frames) (List.length frames');
   List.iter2
     (fun f f' -> check frame descr { f with header = { f.Frame.header with mask } } f')
-    frames
-    frames'
+    frames frames'
 ;;
 
 let roundtrip_unmasked =
@@ -129,9 +128,7 @@ let long_reasons () =
 let masking_keys_are_new () =
   let next = masking_keys () in
   let keys = List.init 200 (fun _ -> next ()) in
-  check
-    (list int)
-    "four bytes each"
+  check (list int) "four bytes each"
     (List.map (fun _ -> 4) keys)
     (List.map String.length keys);
   check int "all different" 200 (List.length (List.sort_uniq String.compare keys))
@@ -143,9 +140,7 @@ let close_frames =
   ; test_case "standard code and reason" `Quick (fun () ->
       check_close (Some 1000) "done" (close_payload 1000 "done"))
   ; test_case "private code is preserved" `Quick (fun () ->
-      check_close
-        (Some 4009)
-        "subscription limit"
+      check_close (Some 4009) "subscription limit"
         (close_payload 4009 "subscription limit"))
   ; test_case "one-byte payload is invalid" `Quick (fun () ->
       match Close_frame.of_payload "\001" with
@@ -249,8 +244,7 @@ let utf8 =
 ;;
 
 let () =
-  run
-    "fastws"
+  run "fastws"
     [ "roundtrip", roundtrip_unmasked
     ; "roundtrip_masked", roundtrip_masked
     ; "roundtrip_multi", roundtrip_unmasked_multi
