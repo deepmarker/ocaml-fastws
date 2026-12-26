@@ -164,9 +164,10 @@ let send_all t ~to_frame =
     if is_over t
     then return `Reader_closed
     else
-      Deferred.any_unit
-        [ Writer.flushed t.sender.writer; Writer.close_finished t.sender.writer ]
-      >>| fun () -> `Ok
+      Writer.flushed_or_failed_with_result t.sender.writer
+      >>| function
+      | Flushed _ -> `Ok
+      | Consumer_left | Error | Force_closed -> `Reader_closed
   in
   let consumer = Pipe.add_consumer t.from_user ~downstream_flushed in
   (t.too_late >>> fun () -> finish t);
