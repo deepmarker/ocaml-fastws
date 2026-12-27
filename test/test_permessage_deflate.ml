@@ -19,6 +19,7 @@ let decompress ?(max_size = no_limit) t s =
   match Deflate.decompress t ~max_size s with
   | Ok plain -> plain
   | Error Too_big -> "<too big>"
+  | Error Invalid_utf8 -> "<invalid utf8>"
   | Error (Corrupt _) -> "<corrupt>"
 ;;
 
@@ -226,6 +227,71 @@ let promised_window () =
   check int "the server's own idea" limited (after ~offer:[] promise)
 ;;
 
+let incremental_utf8 () =
+  let s = create `Server []
+  and c = create `Client [] in
+  (* Valid multi-byte UTF-8 spanning well past the 16 KiB initial output buffer. *)
+  let valid = String.concat (List.init 10_000 ~f:(fun _ -> "a\xe2\x82\xac\xf0\x9f\x98\x80")) in
+  let comp_valid = Deflate.compress s valid in
+  let bs_valid = Bigstring.of_string comp_valid in
+  (match Deflate.decompress ~check_utf8:true c ~max_size:no_limit comp_valid with
+   | Ok out -> check string "valid utf8 bytes" valid out
+   | Error _ -> fail "expected valid utf8");
+  (match Deflate.decompress_bigstring_direct ~check_utf8:true c ~max_size:no_limit bs_valid ~pos:0 ~len:(Bigstring.length bs_valid) with
+   | Ok (bs, len) -> check string "valid utf8 direct" valid (Bigstring.To_string.sub bs ~pos:0 ~len)
+   | Error _ -> fail "expected valid utf8 direct");
+  (* Invalid UTF-8 at byte 0 followed by 4 MiB of compressible zeros: must fail
+     early with Invalid_utf8 without allocating 4 MiB! *)
+  let s2 = create `Server []
+  and c2 = create `Client [] in
+  let bomb_bad = "\xff" ^ String.make (4 * 1024 * 1024) 'a' in
+  let comp_bad = Deflate.compress s2 bomb_bad in
+  let bs_bad = Bigstring.of_string comp_bad in
+  Gc.full_major ();
+  let before = (Gc.stat ()).major_words in
+  (match Deflate.decompress ~check_utf8:true c2 ~max_size:no_limit comp_bad with
+   | Error Invalid_utf8 -> ()
+   | _ -> fail "expected Invalid_utf8");
+  let after = (Gc.stat ()).major_words in
+  check bool "aborted early before 4 MiB" true (Float.( < ) (after -. before) 100_000.);
+  let c3 = create `Client [] in
+  (match Deflate.decompress_bigstring_direct ~check_utf8:true c3 ~max_size:no_limit bs_bad ~pos:0 ~len:(Bigstring.length bs_bad) with
+   | Error Invalid_utf8 -> ()
+   | _ -> fail "expected Invalid_utf8 direct");
+  Deflate.close s;
+  Deflate.close c;
+  Deflate.close s2;
+  Deflate.close c2;
+  Deflate.close c3
+;;
+
+let direct_and_slice_api () =
+  let s = create `Server []
+  and c = create `Client [] in
+  List.iter messages ~f:(fun m ->
+    let padded = "xx" ^ m ^ "yy" in
+    let b, clen = Deflate.compress_slice_into s padded ~pos:2 ~len:(String.length m) in
+    let bs_out =
+      match Deflate.decompress_bytes_direct c ~max_size:no_limit b ~pos:0 ~len:clen with
+      | Ok x -> x
+      | Error _ -> fail "decompress_bytes_direct failed"
+    in
+    check string "slice -> bytes_direct" m (Bigstring.To_string.sub (fst bs_out) ~pos:0 ~len:(snd bs_out));
+    let bs_in = Bigstring.of_string padded in
+    let b2, clen2 = Deflate.compress_bigstring_into c bs_in ~pos:2 ~len:(String.length m) in
+    let comp_bs = Bigstring.of_bytes (Bytes.sub b2 ~pos:0 ~len:clen2) in
+    let out =
+      match Deflate.decompress_bigstring s ~max_size:no_limit comp_bs ~pos:0 ~len:clen2 with
+      | Ok x -> x
+      | Error _ -> fail "decompress_bigstring failed"
+    in
+    check string "bs -> decompress_bigstring" m out;
+    Deflate.trim s;
+    Deflate.trim c);
+  Deflate.close s;
+  Deflate.close c
+;;
+
 let () =
   run "permessage-deflate"
     [ "round trip", round_trips
@@ -239,6 +305,8 @@ let () =
         ; test_case "negotiation" `Quick negotiation
         ; test_case "answers" `Quick answers
         ; test_case "a promised window" `Quick promised_window
+        ; test_case "incremental UTF-8 aborts early" `Quick incremental_utf8
+        ; test_case "direct and slice API" `Quick direct_and_slice_api
         ] )
     ]
 ;;

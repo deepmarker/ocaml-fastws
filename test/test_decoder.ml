@@ -44,6 +44,37 @@ let decode ?deflate ?(max_message_size = 1000) ?(role = `Client) ~chunk bytes =
   Queue.to_list got
 ;;
 
+let decode_direct ?deflate ?(max_message_size = 1000) ?(role = `Client) ~chunk bytes =
+  let deflate =
+    Option.map deflate ~f:(fun p -> Deflate.of_params role p |> Result.ok_or_failwith)
+  in
+  let t = Decoder.create ?deflate ~max_message_size role in
+  let buf = Bigstring.of_string bytes in
+  let got = Queue.create () in
+  let on_message opcode bs ~pos ~len =
+    let payload = Bigstring.To_string.sub bs ~pos ~len in
+    Queue.enqueue got (sprintf !"%{sexp:Opcode.t} %s" opcode payload)
+  in
+  let on_control (fr : Frame.t) =
+    Queue.enqueue got (sprintf !"%{sexp:Opcode.t} %s" fr.header.opcode fr.payload)
+  in
+  let rec go ~pos ~stop =
+    match Decoder.feed_direct t buf ~pos ~len:(stop - pos) ~on_message ~on_control with
+    | Error { status; _ } -> Queue.enqueue got (sprintf "close %d" (Status.to_int status))
+    | Ok (`Paused n) -> go ~pos:(pos + n) ~stop
+    | Ok ((`Continue | `Consumed _) as progress) ->
+      let pos =
+        match progress with
+        | `Continue -> stop
+        | `Consumed (n, _) -> pos + n
+      in
+      if stop < String.length bytes
+      then go ~pos ~stop:(Int.min (String.length bytes) (stop + chunk))
+  in
+  go ~pos:0 ~stop:(Int.min chunk (String.length bytes));
+  Queue.to_list got
+;;
+
 let case ?deflate ?max_message_size ?role name frames expected =
   let bytes = String.concat frames in
   let run () =
@@ -53,7 +84,11 @@ let case ?deflate ?max_message_size ?role name frames expected =
         check (list string)
           (sprintf "in chunks of %d" chunk)
           expected
-          (decode ?deflate ?max_message_size ?role ~chunk bytes))
+          (decode ?deflate ?max_message_size ?role ~chunk bytes);
+        check (list string)
+          (sprintf "direct in chunks of %d" chunk)
+          expected
+          (decode_direct ?deflate ?max_message_size ?role ~chunk bytes))
   in
   test_case name `Quick run
 ;;

@@ -12,6 +12,9 @@ val start : t
     [pos]. *)
 val feed : t -> bytes -> pos:int -> len:int -> t
 
+(** Like {!feed}, reading directly from a [Bigstringaf.t] without copying. *)
+val feed_bigstring : t -> Bigstringaf.t -> pos:int -> len:int -> t
+
 (** The bytes seen so far begin no valid UTF-8 text, whatever follows. *)
 val is_invalid : t -> bool
 
@@ -20,3 +23,6 @@ val is_complete : t -> bool
 
 (** Whether a whole string is valid UTF-8. *)
 val is_valid : string -> bool
+
+(** Whether a slice of a [Bigstringaf.t] is valid UTF-8. *)
+val is_valid_bigstring : Bigstringaf.t -> pos:int -> len:int -> bool

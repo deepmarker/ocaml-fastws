@@ -240,41 +240,18 @@ module Server = struct
        | Error why -> refuse w ~status:"500 Internal Server Error" (Error.of_string why))
   ;;
 
-  let accept
-        ?(src = default_log)
+  let accept_with
         ?(handshake_timeout = default_handshake_timeout)
-        ?max_message_size
-        ?on_pong
-        ?on_close
-        ?monitor
-        ?hb
-        ?max_idle
         ?(authorize = fun (_ : request) -> Deferred.Or_error.ok_unit)
         ?(protocol = fun (_ : string list) -> None)
         ?(deflate = false)
         ?(extra_headers = [])
+        ~make_connection
         r
         w
-        of_frame
-        to_frame
     =
-    Connection.check_options ?max_message_size ?hb ?max_idle ();
     let r = Async_uri.Chunk_reader.of_reader r in
-    let connection extensions =
-      of_initialized
-        ~src
-        ?max_message_size
-        ?on_pong
-        ?on_close
-        ?monitor
-        ?hb
-        ?max_idle
-        r
-        w
-        extensions
-        of_frame
-        to_frame
-    in
+    let connection extensions = make_connection r w extensions in
     let deadline = Time_ns.add (Time_ns.now ()) handshake_timeout in
     let in_time d = Clock_ns.with_timeout (Time_ns.diff deadline (Time_ns.now ())) d in
     in_time (Http_head.read ~max_bytes:max_head_bytes r)
@@ -305,6 +282,49 @@ module Server = struct
           | `Result (Error why) -> refuse w ~status:"403 Forbidden" why
           | `Result (Ok ()) ->
             upgrade ~protocol ~deflate ~extra_headers ~connection w checked))
+  ;;
+
+  let accept
+        ?(src = default_log)
+        ?handshake_timeout
+        ?max_message_size
+        ?on_pong
+        ?on_close
+        ?monitor
+        ?hb
+        ?max_idle
+        ?authorize
+        ?protocol
+        ?deflate
+        ?extra_headers
+        r
+        w
+        of_frame
+        to_frame
+    =
+    Connection.check_options ?max_message_size ?hb ?max_idle ();
+    accept_with
+      ?handshake_timeout
+      ?authorize
+      ?protocol
+      ?deflate
+      ?extra_headers
+      ~make_connection:(fun r w extensions ->
+        of_initialized
+          ~src
+          ?max_message_size
+          ?on_pong
+          ?on_close
+          ?monitor
+          ?hb
+          ?max_idle
+          r
+          w
+          extensions
+          of_frame
+          to_frame)
+      r
+      w
   ;;
 
   (* Accepting one connection more than the process may have open files raises,
@@ -464,23 +484,7 @@ let with_connection'
 let of_frame_s { Frame.payload; _ } = payload
 let to_frame_s = Frame.String.text
 
-let connect_or_result
-      ?src
-      ?timeout
-      ?max_message_size
-      ?on_pong
-      ?on_close
-      ?extra_headers
-      ?extensions
-      ?protocols
-      ?monitor
-      ?hb
-      ?max_idle
-      of_frame
-      to_frame
-      url
-  =
-  Connection.check_options ?max_message_size ?hb ?max_idle ();
+let connect_transport_or_result ~timeout ~close_conn ~handshake_fn url =
   let started = Time_ns.now () in
   let timed_out = Ivar.create () in
   let interrupt = Option.map timeout ~f:(fun _ -> Ivar.read timed_out) in
@@ -497,24 +501,7 @@ let connect_or_result
       close_transport r w >>| fun () -> Error `Timeout
     | _ ->
       Monitor.try_with ~extract_exn:true (fun () ->
-        connect
-          ~transport:{ socket = s; tls }
-          ?timeout
-          ?max_message_size
-          ?on_pong
-          ?on_close
-          ?extra_headers
-          ?extensions
-          ?protocols
-          ?monitor
-          ?hb
-          ?max_idle
-          ?src
-          url
-          r
-          w
-          of_frame
-          to_frame)
+        handshake_fn ~transport:{ socket = s; tls } ~timeout r w)
       >>= (function
        | Error exn -> close_transport r w >>= fun () -> raise exn
        | Ok x -> return x)
@@ -537,9 +524,51 @@ let connect_or_result
     (* The TCP and the TLS connections each have [timeout] too, and the attempt may
        still succeed: nobody is there to close that connection. *)
     upon attempt (function
-      | Ok (Ok conn) -> close conn
+      | Ok (Ok conn) -> close_conn conn
       | Ok (Error _) | Error _ -> ());
     Error `Timeout
+;;
+
+let connect_or_result
+      ?src
+      ?timeout
+      ?max_message_size
+      ?on_pong
+      ?on_close
+      ?extra_headers
+      ?extensions
+      ?protocols
+      ?monitor
+      ?hb
+      ?max_idle
+      of_frame
+      to_frame
+      url
+  =
+  Connection.check_options ?max_message_size ?hb ?max_idle ();
+  connect_transport_or_result
+    ~timeout
+    ~close_conn:close
+    ~handshake_fn:(fun ~transport ~timeout r w ->
+      connect
+        ~transport
+        ?timeout
+        ?max_message_size
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        ?src
+        url
+        r
+        w
+        of_frame
+        to_frame)
+    url
 ;;
 
 let connect_or_error
@@ -578,6 +607,266 @@ let connect_or_error
   | Error exn -> Or_error.of_exn exn
   | Ok result -> Result.map_error result ~f:to_error
 ;;
+
+module Direct = struct
+  type kind = Connection.Direct.kind =
+    | Text
+    | Binary
+
+  type t =
+    { conn : Connection.Direct.t
+    ; transport : transport option
+    }
+
+  let transport t = t.transport
+  let run t ~on_message = Connection.Direct.run t.conn ~on_message
+  let send t kind s = Connection.Direct.send t.conn kind s
+  let send_sub t kind s ~pos ~len = Connection.Direct.send_sub t.conn kind s ~pos ~len
+  let send_bytes t kind b ~pos ~len = Connection.Direct.send_bytes t.conn kind b ~pos ~len
+
+  let send_bigstring t kind b ~pos ~len =
+    Connection.Direct.send_bigstring t.conn kind b ~pos ~len
+  ;;
+
+  let send_ping t ?payload () = Connection.Direct.send_ping t.conn ?payload ()
+  let send_close t ?status ?reason () = Connection.Direct.send_close t.conn ?status ?reason ()
+  let close t = Connection.Direct.close t.conn
+  let is_closed t = Connection.Direct.is_closed t.conn
+  let closed t = Connection.Direct.closed t.conn
+  let is_congested t = Connection.Direct.is_congested t.conn
+  let flushed t = Connection.Direct.flushed t.conn
+
+  let of_initialized
+        ?(src = default_log)
+        ?transport
+        ?(max_message_size = default_max_message_size)
+        ?on_pong
+        ?on_close
+        ?monitor
+        ?hb
+        ?max_idle
+        r
+        w
+        headers
+    =
+    let conn =
+      Connection.Direct.create
+        ~src
+        ?monitor
+        ?on_pong
+        ?on_close
+        ?hb
+        ?max_idle
+        ?deflate:(deflate_of_headers headers)
+        ~max_message_size
+        ~role:`Server
+        r
+        w
+    in
+    { conn; transport }
+  ;;
+
+  let connect
+        ?(src = default_log)
+        ?transport
+        ?timeout
+        ?(max_message_size = default_max_message_size)
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        url
+        r
+        w
+    =
+    Connection.check_options ~max_message_size ?hb ?max_idle ();
+    Fastws_async_raw.connect ?timeout ?extra_headers ?extensions ?protocols src url r w
+    >>|? fun deflate ->
+    let conn =
+      Connection.Direct.create
+        ~src
+        ?monitor
+        ?on_pong
+        ?on_close
+        ?hb
+        ?max_idle
+        ?deflate
+        ~max_message_size
+        ~role:`Client
+        r
+        w
+    in
+    { conn; transport }
+  ;;
+
+  let connect_or_result
+        ?src
+        ?timeout
+        ?max_message_size
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        url
+    =
+    Connection.check_options ?max_message_size ?hb ?max_idle ();
+    connect_transport_or_result
+      ~timeout
+      ~close_conn:close
+      ~handshake_fn:(fun ~transport ~timeout r w ->
+        connect
+          ~transport
+          ?timeout
+          ?max_message_size
+          ?on_pong
+          ?on_close
+          ?extra_headers
+          ?extensions
+          ?protocols
+          ?monitor
+          ?hb
+          ?max_idle
+          ?src
+          url
+          r
+          w)
+      url
+  ;;
+
+  let connect_or_error
+        ?src
+        ?timeout
+        ?max_message_size
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        url
+    =
+    Monitor.try_with ~extract_exn:true (fun () ->
+      connect_or_result
+        ?src
+        ?timeout
+        ?max_message_size
+        ?on_pong
+        ?on_close
+        ?extra_headers
+        ?extensions
+        ?protocols
+        ?monitor
+        ?hb
+        ?max_idle
+        url)
+    >>| function
+    | Error exn -> Or_error.of_exn exn
+    | Ok result -> Result.map_error result ~f:to_error
+  ;;
+
+  module Server = struct
+    let accept
+          ?(src = default_log)
+          ?handshake_timeout
+          ?max_message_size
+          ?on_pong
+          ?on_close
+          ?monitor
+          ?hb
+          ?max_idle
+          ?authorize
+          ?protocol
+          ?deflate
+          ?extra_headers
+          r
+          w
+      =
+      Connection.check_options ?max_message_size ?hb ?max_idle ();
+      Server.accept_with
+        ?handshake_timeout
+        ?authorize
+        ?protocol
+        ?deflate
+        ?extra_headers
+        ~make_connection:(fun r w extensions ->
+          of_initialized
+            ~src
+            ?max_message_size
+            ?on_pong
+            ?on_close
+            ?monitor
+            ?hb
+            ?max_idle
+            r
+            w
+            extensions)
+        r
+        w
+    ;;
+
+    let serve
+          ?(src = default_log)
+          ?(max_connections = Server.default_max_connections ())
+          ?handshake_timeout
+          ?max_message_size
+          ?on_pong
+          ?on_close
+          ?monitor
+          ?hb
+          ?max_idle
+          ?authorize
+          ?protocol
+          ?deflate
+          ?extra_headers
+          ?(on_refused = fun (_ : Socket.Address.Inet.t) (_ : Error.t) -> ())
+          where
+          handler
+      =
+      Connection.check_options ?max_message_size ?hb ?max_idle ();
+      let on_handler_error addr exn =
+        Logs.err ~src (fun m ->
+          m "%s: handler raised: %a" (Socket.Address.Inet.to_string addr) Exn.pp exn)
+      in
+      let on_handler_error = `Call on_handler_error in
+      Tcp.Server.create ~max_connections ~on_handler_error where (fun addr r w ->
+        accept
+          ~src
+          ?handshake_timeout
+          ?max_message_size
+          ?on_pong
+          ?on_close
+          ?monitor
+          ?hb
+          ?max_idle
+          ?authorize
+          ?protocol
+          ?deflate
+          ?extra_headers
+          r
+          w
+        >>= function
+        | Error e ->
+          on_refused addr e;
+          Deferred.unit
+        | Ok (request, conn) ->
+          Monitor.protect
+            (fun () -> handler addr request conn)
+            ~finally:(fun () ->
+              close conn;
+              Writer.close_finished w))
+    ;;
+  end
+end
 
 module Raw = Fastws_async_raw
 

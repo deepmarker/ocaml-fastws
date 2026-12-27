@@ -13,7 +13,12 @@ end
 
 (** Random bytes from the kernel, as RFC 6455 (section 10.3) wants for masking
     keys: a peer that sees some must not be able to tell the next. *)
-module Crypto : CRYPTO with type buffer = string
+module Crypto : sig
+  include CRYPTO with type buffer = string
+
+  (** Fill [len] bytes of [buf] from [pos] in place with kernel entropy. *)
+  val fill : bytes -> pos:int -> len:int -> unit
+end
 
 (** The masking keys of one connection: each call of [masking_keys ()] gives the
     next one, from {!Crypto}. They are taken 64 at a time: a system call for each
@@ -105,6 +110,51 @@ module Header : sig
 
   (** The header as it goes on the wire. *)
   val to_bytes : t -> bytes
+
+  (** Write an unmasked header into [b] at [pos] and return bytes written (2..10). *)
+  val blit_unmasked
+    :  opcode:Opcode.t
+    -> rsv:int
+    -> final:bool
+    -> length:int
+    -> bytes
+    -> pos:int
+    -> int
+
+  (** Write a masked header into [b] at [pos], reading the 4-byte key from
+      [key] at [key_pos], and return bytes written (6..14). *)
+  val blit_masked_bytes
+    :  opcode:Opcode.t
+    -> rsv:int
+    -> final:bool
+    -> length:int
+    -> key:bytes
+    -> key_pos:int
+    -> bytes
+    -> pos:int
+    -> int
+
+  (** Write a masked or unmasked header directly into a [Bigstringaf.t] at [pos]
+      and return bytes written (2..14). *)
+  val blit_unmasked_bigstring
+    :  opcode:Opcode.t
+    -> rsv:int
+    -> final:bool
+    -> length:int
+    -> Bigstringaf.t
+    -> pos:int
+    -> int
+
+  val blit_masked_bigstring
+    :  opcode:Opcode.t
+    -> rsv:int
+    -> final:bool
+    -> length:int
+    -> key:bytes
+    -> key_pos:int
+    -> Bigstringaf.t
+    -> pos:int
+    -> int
 
   val serialize : Faraday.t -> t -> unit
 end

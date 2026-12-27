@@ -18,6 +18,7 @@ let decompress_exn t compressed =
   match Deflate.decompress t ~max_size:Int.max_value compressed with
   | Ok plain -> plain
   | Error Too_big -> failwith "too big"
+  | Error Invalid_utf8 -> failwith "invalid utf8"
   | Error (Corrupt why) -> failwith why
 ;;
 

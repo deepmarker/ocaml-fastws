@@ -328,6 +328,154 @@ module Server : sig
     -> (Socket.Address.Inet.t, 'port) Tcp.Server.t Deferred.t
 end
 
+(** {1 Direct zero-copy API}
+
+    Zero-copy, callback-driven WebSocket connections avoiding per-message pipe,
+    string, and major-heap payload allocations. Received messages are passed to
+    [on_message] as borrowed [Bigstring.t] slices valid only during the call;
+    copy out any bytes needed afterwards. Outgoing frames are blitted and masked
+    directly into the writer's off-heap buffer in a single pass. *)
+module Direct : sig
+  type t
+
+  type kind =
+    | Text
+    | Binary
+
+  val transport : t -> transport option
+
+  (** Start reading frames and deliver completed messages to [on_message] until
+      the connection ends. Resolves when the connection is over.
+      @raise Invalid_argument if {!run} was already called on this connection. *)
+  val run
+    :  t
+    -> on_message:(kind -> Bigstring.t -> pos:int -> len:int -> unit)
+    -> unit Deferred.t
+
+  val send : t -> kind -> string -> unit
+  val send_sub : t -> kind -> string -> pos:int -> len:int -> unit
+  val send_bytes : t -> kind -> Bytes.t -> pos:int -> len:int -> unit
+  val send_bigstring : t -> kind -> Bigstring.t -> pos:int -> len:int -> unit
+
+  (** Send a Ping frame (payload at most 125 bytes). *)
+  val send_ping : t -> ?payload:string -> unit -> unit
+
+  (** Initiate an orderly close with an optional status code and reason. *)
+  val send_close : t -> ?status:Status.t -> ?reason:string -> unit -> unit
+
+  (** Initiate an orderly close with an empty Close frame. *)
+  val close : t -> unit
+
+  val is_closed : t -> bool
+  val closed : t -> unit Deferred.t
+
+  (** [true] when unsent bytes queued in the writer exceed the congestion mark
+      (64 KiB). Callers sending in a loop can await {!flushed} for backpressure. *)
+  val is_congested : t -> bool
+
+  val flushed : t -> unit Deferred.t
+
+  val of_initialized
+    :  ?src:Logs.src
+    -> ?transport:transport
+    -> ?max_message_size:int
+    -> ?on_pong:(Time_ns.t option -> unit)
+    -> ?on_close:(Close_frame.t -> unit)
+    -> ?monitor:Monitor.t
+    -> ?hb:Time_ns.Span.t
+    -> ?max_idle:Time_ns.Span.t
+    -> Async_uri.Chunk_reader.t
+    -> Writer.t
+    -> (string * string) list
+    -> t
+
+  val connect
+    :  ?src:Logs.src
+    -> ?transport:transport
+    -> ?timeout:Time_ns.Span.t
+    -> ?max_message_size:int
+    -> ?on_pong:(Time_ns.t option -> unit)
+    -> ?on_close:(Close_frame.t -> unit)
+    -> ?extra_headers:(string * string) list
+    -> ?extensions:(string * string option) list
+    -> ?protocols:string list
+    -> ?monitor:Monitor.t
+    -> ?hb:Time_ns.Span.t
+    -> ?max_idle:Time_ns.Span.t
+    -> Uri.t
+    -> Async_uri.Chunk_reader.t
+    -> Writer.t
+    -> (t, Fastws_async_raw.err) Deferred.Result.t
+
+  val connect_or_result
+    :  ?src:Logs.src
+    -> ?timeout:Time_ns.Span.t
+    -> ?max_message_size:int
+    -> ?on_pong:(Time_ns.t option -> unit)
+    -> ?on_close:(Close_frame.t -> unit)
+    -> ?extra_headers:(string * string) list
+    -> ?extensions:(string * string option) list
+    -> ?protocols:string list
+    -> ?monitor:Monitor.t
+    -> ?hb:Time_ns.Span.t
+    -> ?max_idle:Time_ns.Span.t
+    -> Uri.t
+    -> (t, Fastws_async_raw.err) Deferred.Result.t
+
+  val connect_or_error
+    :  ?src:Logs.src
+    -> ?timeout:Time_ns.Span.t
+    -> ?max_message_size:int
+    -> ?on_pong:(Time_ns.t option -> unit)
+    -> ?on_close:(Close_frame.t -> unit)
+    -> ?extra_headers:(string * string) list
+    -> ?extensions:(string * string option) list
+    -> ?protocols:string list
+    -> ?monitor:Monitor.t
+    -> ?hb:Time_ns.Span.t
+    -> ?max_idle:Time_ns.Span.t
+    -> Uri.t
+    -> t Deferred.Or_error.t
+
+  module Server : sig
+    val accept
+      :  ?src:Logs.src
+      -> ?handshake_timeout:Time_ns.Span.t
+      -> ?max_message_size:int
+      -> ?on_pong:(Time_ns.t option -> unit)
+      -> ?on_close:(Close_frame.t -> unit)
+      -> ?monitor:Monitor.t
+      -> ?hb:Time_ns.Span.t
+      -> ?max_idle:Time_ns.Span.t
+      -> ?authorize:(Server.request -> unit Deferred.Or_error.t)
+      -> ?protocol:(string list -> string option)
+      -> ?deflate:bool
+      -> ?extra_headers:(string * string) list
+      -> Reader.t
+      -> Writer.t
+      -> (Server.request * t) Deferred.Or_error.t
+
+    val serve
+      :  ?src:Logs.src
+      -> ?max_connections:int
+      -> ?handshake_timeout:Time_ns.Span.t
+      -> ?max_message_size:int
+      -> ?on_pong:(Time_ns.t option -> unit)
+      -> ?on_close:(Close_frame.t -> unit)
+      -> ?monitor:Monitor.t
+      -> ?hb:Time_ns.Span.t
+      -> ?max_idle:Time_ns.Span.t
+      -> ?authorize:(Server.request -> unit Deferred.Or_error.t)
+      -> ?protocol:(string list -> string option)
+      -> ?deflate:bool
+      -> ?extra_headers:(string * string) list
+      -> ?on_refused:(Socket.Address.Inet.t -> Error.t -> unit)
+      -> (Socket.Address.Inet.t, 'port) Tcp.Where_to_listen.t
+      -> (Socket.Address.Inet.t -> Server.request -> t -> unit Deferred.t)
+      -> (Socket.Address.Inet.t, 'port) Tcp.Server.t Deferred.t
+  end
+end
+
 module Raw = Fastws_async_raw
 
 (*---------------------------------------------------------------------------

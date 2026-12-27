@@ -31,6 +31,7 @@
   sexplib
   ppx_sexp_conv
   faraday
+  bigstringaf
   (alcotest :with-test))
  (tags
   (websocket async)))
@@ -45,8 +46,7 @@
   digestif
   (base64
    (>= 3.0.0))
-  (camlzip
-   (>= 1.12))
+  conf-zlib
   uri-sexp
   core
   core_unix
