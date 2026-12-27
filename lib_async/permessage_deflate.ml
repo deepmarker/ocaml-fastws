@@ -444,9 +444,9 @@ let inflate_rest_bytes t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos
   go pos utf8
 ;;
 
-let finish_bytes_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop ~marker_pos =
+let finish_bytes_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 ~output_full src ~pos ~stop ~marker_pos =
   let ended, utf8 =
-    if pos < stop
+    if pos < stop || output_full
     then inflate_rest_bytes t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop
     else false, utf8
   in
@@ -527,6 +527,7 @@ let decompress_into_bytes t ~oneshot ~step ~max_size ~check_utf8 src ~pos ~len =
           src
           ~pos:next_pos
           ~stop:(pos + len)
+          ~output_full:(rc = 0 && produced = room)
           ~marker_pos;
         let out = Bytes.To_string.sub t.output ~pos:0 ~len:t.filled in
         clear_output t;
@@ -601,9 +602,9 @@ let inflate_rest_bs t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~s
   go pos utf8
 ;;
 
-let finish_bs_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop ~marker_pos =
+let finish_bs_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 ~output_full src ~pos ~stop ~marker_pos =
   let ended, utf8 =
-    if pos < stop
+    if pos < stop || output_full
     then inflate_rest_bs t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop
     else false, utf8
   in
@@ -685,6 +686,7 @@ let decompress_bigstring_direct ?(check_utf8 = false) t ~max_size buf ~pos ~len 
           buf
           ~pos:next_pos
           ~stop:(pos + len)
+          ~output_full:(rc = 0 && produced = room)
           ~marker_pos;
         Ok (t.output_bs, t.filled_bs))
     with
@@ -722,6 +724,7 @@ let decompress_bytes_direct ?(check_utf8 = false) t ~max_size bytes ~pos ~len =
         src
         ~pos
         ~stop:(pos + len)
+        ~output_full:false
         ~marker_pos:0;
       Ok (t.output_bs, t.filled_bs)
     with

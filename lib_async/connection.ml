@@ -527,8 +527,8 @@ let finish t =
 ;;
 
 let send_message t ~to_frame message =
-  match to_frame message with
-  | frame -> send t.sender frame
+  match send t.sender (to_frame message) with
+  | () -> ()
   | exception exn ->
     report_exn ~src:t.sender.src ~monitor:t.monitor "cannot send a message" exn;
     finish t
@@ -835,6 +835,8 @@ module Direct = struct
     ; mutable closing_locally : bool
     ; mutable running : bool
     ; mutable deadline_started : bool
+    ; mutable replies : int (* bytes queued while handling what was read, not known to be out *)
+    ; mutable replies_end : Int63.t (* where the last of them ends in the writer's stream *)
     ; too_late : unit Ivar.t
     ; over : unit Ivar.t
     ; context : Execution_context.t
@@ -1073,6 +1075,8 @@ module Direct = struct
           Decoder.clear decoder;
           d_continue)
         else (
+          let writer = d.sender.writer in
+          let before = Writer.bytes_received writer in
           let res =
             Scheduler.within_context d.context (fun () ->
               Decoder.feed_direct
@@ -1097,7 +1101,13 @@ module Direct = struct
             Decoder.clear decoder;
             d_continue
           | Ok (Ok progress) ->
-            if is_congested d
+            if Int63.( >= ) (Writer.bytes_written writer) d.replies_end then d.replies <- 0;
+            let after = Writer.bytes_received writer in
+            if Int63.( > ) after before
+            then (
+              d.replies <- d.replies + Int63.to_int_exn (Int63.( - ) after before);
+              d.replies_end <- after);
+            if d.replies >= max_unsent && is_congested d
             then
               flushed d
               >>= fun () ->
@@ -1167,6 +1177,8 @@ module Direct = struct
       ; closing_locally = false
       ; running = false
       ; deadline_started = false
+      ; replies = 0
+      ; replies_end = Int63.zero
       ; too_late = Ivar.create ()
       ; over = Ivar.create ()
       ; context = Scheduler.current_execution_context ()

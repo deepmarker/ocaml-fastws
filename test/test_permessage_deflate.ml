@@ -95,6 +95,33 @@ let odd_ends () =
   refused "a block without its end" "f248cdc9c9"
 ;;
 
+(* One final block that repeats a letter [size] times. Its end shares the last byte with
+   the last copy, so when the output is full in that copy, all the input is read. *)
+let final_block_over_a_full_output () =
+  let copies = 62 in
+  let final_block size =
+    let letters = List.init (size - (copies * 258)) ~f:(fun _ -> "10010001") in
+    let copies = List.init copies ~f:(fun _ -> "1100010100000") in
+    let bits = String.concat (("110" :: letters) @ copies @ [ "0000000" ]) in
+    String.init (String.length bits / 8) ~f:(fun i ->
+      String.sub bits ~pos:(8 * i) ~len:8 |> String.rev |> ( ^ ) "0b" |> Int.of_string
+      |> Char.of_int_exn)
+  in
+  List.iter [ 16_384; 16_385; 16_500; 16_642; 16_643 ] ~f:(fun size ->
+    let expected = String.make size 'a' in
+    let compressed = final_block size in
+    let what = Int.to_string size in
+    check string what expected (decompress (create `Client []) compressed);
+    let buf = Bigstring.of_string compressed in
+    match
+      Deflate.decompress_bigstring_direct (create `Client []) ~max_size:no_limit buf ~pos:0
+        ~len:(Bigstring.length buf)
+    with
+    | Ok (out, len) ->
+      check string (what ^ ", direct") expected (Bigstring.To_string.sub out ~pos:0 ~len)
+    | Error _ -> failf "%s, direct: refused" what)
+;;
+
 (* Each of these blocks is two bytes and yields nothing. Carrying the window over
    by copying it took 32 KiB twice for each: half a second for a megabyte, during
    which no other connection was served. *)
@@ -298,6 +325,8 @@ let () =
     ; ( "RFC 7692"
       , [ test_case "examples" `Quick rfc_examples
         ; test_case "odd ends" `Quick odd_ends
+        ; test_case "a final block over a full output" `Quick
+            final_block_over_a_full_output
         ; test_case "empty final blocks" `Quick empty_final_blocks
         ; test_case "limits" `Quick limits
         ; test_case "a refused message frees its memory" `Quick refusal_frees

@@ -959,6 +959,29 @@ let sending_failure () =
   within "the other side's end" (Ivar.read closed) >>= fun () -> Tcp.Server.close server
 ;;
 
+(* Compression fails when zlib has no memory left. Here its stream is closed. *)
+let compression_failure () =
+  let module Deflate = Fastws_async__.Permessage_deflate in
+  let deflate = Deflate.of_params `Client [] |> Result.ok_or_failwith in
+  ignore (Deflate.compress deflate "first" : string);
+  Deflate.close deflate;
+  let strings, from_peer = Pipe.create () in
+  Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+  >>= fun (writer, _) ->
+  let monitor = Monitor.create () in
+  let error = Monitor.detach_and_get_next_error monitor in
+  let r, w =
+    Fastws_async__.Connection.create ~src:Logs.default ~monitor ~deflate
+      ~max_message_size:1_000 ~role:`Client ~of_frame:payload ~to_frame:text
+      (Async_uri.Chunk_reader.of_string_pipe strings)
+      writer
+  in
+  Pipe.write_without_pushback w "bad";
+  within "the monitor" error
+  >>= fun (_ : exn) ->
+  within "the end" (Pipe.closed r) >>| fun () -> Pipe.close from_peer
+;;
+
 let user_writes_a_close () =
   Fastws_async.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os payload Fn.id
     (fun _ _ conn ->
@@ -1572,6 +1595,73 @@ let direct_violations_and_errors () =
   Tcp.Server.close server
 ;;
 
+(* More than the sockets hold, both ways at once: a side that waits for its own messages
+   to leave before it reads would wait for ever. *)
+let direct_both_sides_send () =
+  let module Direct = Fastws_async.Direct in
+  let size = 1_000_000 in
+  let count = 32 in
+  let message = Bigstring.of_string (String.make size 'a') in
+  let exchange conn =
+    let got = ref 0 in
+    let all = Ivar.create () in
+    for _ = 1 to count do
+      Direct.send_bigstring conn Binary message ~pos:0 ~len:size
+    done;
+    don't_wait_for
+      (Direct.run conn ~on_message:(fun _ _ ~pos:_ ~len ->
+         got := !got + len;
+         if !got = count * size then Ivar.fill_exn all ()));
+    Ivar.read all
+  in
+  let server_got_all = Ivar.create () in
+  Direct.Server.serve Tcp.Where_to_listen.of_port_chosen_by_os (fun _ _ conn ->
+    exchange conn
+    >>= fun () ->
+    Ivar.fill_exn server_got_all ();
+    Direct.closed conn)
+  >>= fun server ->
+  Direct.connect_or_error ~extensions:[] (url server "/")
+  >>| ok_exn
+  >>= fun conn ->
+  within "both sides"
+    (Deferred.all_unit [ exchange conn; Ivar.read server_got_all ])
+  >>= fun () ->
+  Direct.close conn;
+  Tcp.Server.close server
+;;
+
+(* Reading still waits for the answers given in [on_message]: a peer that sends and does
+   not read must not fill the memory. *)
+let direct_waits_for_its_answers () =
+  let module Direct = Fastws_async.Direct in
+  let strings, from_peer = Pipe.create () in
+  let sent, sink = Pipe.create () in
+  Writer.of_pipe (Info.of_string "sink") sink
+  >>= fun (writer, _) ->
+  let conn =
+    Direct.of_initialized (Async_uri.Chunk_reader.of_string_pipe strings) writer []
+  in
+  let got = ref 0 in
+  let all = Ivar.create () in
+  let answer = String.make 1_000_000 'x' in
+  don't_wait_for
+    (Direct.run conn ~on_message:(fun kind _ ~pos:_ ~len:_ ->
+       incr got;
+       Direct.send conn kind answer;
+       if !got = 5 then Ivar.fill_exn all ()));
+  Deferred.List.iter ~how:`Sequential (List.range 0 5) ~f:(fun _ ->
+    Pipe.write_without_pushback from_peer "\x82\x81\x00\x00\x00\x00a";
+    Clock_ns.after (Time_ns.Span.of_int_ms 20))
+  >>= fun () ->
+  check int "one answer waits" 1 !got;
+  don't_wait_for (Pipe.drain sent);
+  within "the others" (Ivar.read all)
+  >>| fun () ->
+  Direct.close conn;
+  Pipe.close from_peer
+;;
+
 let direct_ended_is_forgotten () =
   let known = Stdlib.Weak.create 10 in
   let one i =
@@ -1656,6 +1746,8 @@ let () =
          , [ test_case "echo round trip (plain)" `Quick (direct_echo_round_trip ~deflate:false)
            ; test_case "echo round trip (deflate)" `Quick (direct_echo_round_trip ~deflate:true)
            ; test_case "violations and handler errors" `Quick direct_violations_and_errors
+           ; test_case "both sides send at once" `Quick direct_both_sides_send
+           ; test_case "waits for its answers" `Quick direct_waits_for_its_answers
            ; test_case "ended direct connection is forgotten" `Quick direct_ended_is_forgotten
            ] )
        ; ( "client"
@@ -1693,6 +1785,7 @@ let () =
            ; test_case "pings and no reading" `Quick ping_flood
            ; test_case "a burst is sent together" `Quick burst_is_sent_together
            ; test_case "a message that makes no frame" `Quick sending_failure
+           ; test_case "a message that cannot be compressed" `Quick compression_failure
            ] )
        ]);
   never_returns (Scheduler.go ())
