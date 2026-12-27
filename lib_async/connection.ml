@@ -31,6 +31,8 @@ type ('r, 'w) t =
   ; of_frame : Frame.t -> 'r
   ; to_user : 'r Pipe.Writer.t
   ; from_user : 'w Pipe.Reader.t
+  ; w : 'w Pipe.Writer.t
+    (** The other end of [from_user], to close it and keep what it holds. *)
   ; flush_target : Writer.t option ref
     (** The pipe keeps its consumer after close. The consumer holds only this
         reference, cleared when nothing more can be flushed. *)
@@ -169,29 +171,28 @@ let compress deflate (frame : Frame.t) =
   | _ -> frame
 ;;
 
-(* The messages written together leave in one system call: the writer sends at
-   the end of the Async cycle. *)
-let rec send_messages t ~to_frame messages =
-  match Queue.dequeue messages with
-  | None -> Deferred.unit
-  | Some _ when is_over t || t.sender.close_sent ->
-    (* A Close can precede other messages in the same batch. The pipe already
-       considers the batch read, but its tail will never go out. *)
-    t.flush_target := None;
-    Deferred.unit
-  | Some message ->
-    (match to_frame message with
-     | frame -> send t.sender frame
-     | exception exn ->
-       report t "cannot send a message" exn;
-       finish t);
-    (* When the user writes a Close frame, that closes [w]. *)
-    if t.sender.close_sent then Pipe.close_read t.from_user;
-    if is_congested t.sender
-    then flushed t.sender >>= fun () -> send_messages t ~to_frame messages
-    else send_messages t ~to_frame messages
+let send_message t ~to_frame message =
+  match to_frame message with
+  | frame -> send t.sender frame
+  | exception exn ->
+    report t "cannot send a message" exn;
+    finish t
 ;;
 
+(* When the user writes a Close frame, that closes [w]. What is behind the frame is
+   dropped once it is out, and no sooner: until then the flushes of what came before
+   are still to be answered, and [flush_target] is for all of them. *)
+let end_with_own_close t =
+  Pipe.close t.w;
+  flushed t.sender
+  >>> fun () ->
+  if not (Pipe.is_empty t.from_user) then t.flush_target := None;
+  Pipe.close_read t.from_user
+;;
+
+(* The messages written together leave in one system call: the writer sends at
+   the end of the Async cycle. They are taken one by one all the same, as a pipe
+   has a single answer for all the flushes that a read covers. *)
 let send_all t ~to_frame =
   let target = t.flush_target in
   let downstream_flushed () =
@@ -205,8 +206,20 @@ let send_all t ~to_frame =
   in
   let consumer = Pipe.add_consumer t.from_user ~downstream_flushed in
   (t.too_late >>> fun () -> finish t);
-  Pipe.iter' t.from_user ~flushed:(Consumer consumer) ~f:(send_messages t ~to_frame)
-  >>> fun () -> send t.sender (Option.value t.last_frame ~default:(Frame.String.close ()))
+  let rec go () =
+    match Pipe.read_now t.from_user ~consumer with
+    | `Eof -> send t.sender (Option.value t.last_frame ~default:(Frame.String.close ()))
+    | `Nothing_available -> wait ()
+    | `Ok message ->
+      send_message t ~to_frame message;
+      Pipe.Consumer.values_sent_downstream consumer;
+      if t.sender.close_sent
+      then end_with_own_close t
+      else if is_congested t.sender
+      then flushed t.sender >>> go
+      else go ()
+  and wait () = Pipe.values_available t.from_user >>> fun (_ : [ `Eof | `Ok ]) -> go () in
+  wait ()
 ;;
 
 (* The peer ended the connection, properly or not. The messages it sent before
@@ -455,6 +468,16 @@ let link_pipes t ~r ~w =
   upon (Pipe.closed w) (fun () -> if not (is_over t) then Pipe.close_read r)
 ;;
 
+let check_options ?max_message_size ?hb ?max_idle () =
+  let check option ~is_valid why =
+    if not (Option.for_all option ~f:is_valid) then invalid_arg ("Fastws_async: " ^ why)
+  in
+  let is_positive span = Time_ns.Span.( > ) span Time_ns.Span.zero in
+  check max_message_size ~is_valid:(Int.( <= ) 0) "max_message_size must be non-negative";
+  check hb ~is_valid:is_positive "hb must be positive";
+  check max_idle ~is_valid:is_positive "max_idle must be positive"
+;;
+
 let create
       ~src
       ?monitor
@@ -470,14 +493,7 @@ let create
       reader
       writer
   =
-  if max_message_size < 0
-  then invalid_arg "Fastws_async: max_message_size must be non-negative";
-  Option.iter hb ~f:(fun span ->
-    if Time_ns.Span.( <= ) span Time_ns.Span.zero
-    then invalid_arg "Fastws_async: hb must be positive");
-  Option.iter max_idle ~f:(fun span ->
-    if Time_ns.Span.( <= ) span Time_ns.Span.zero
-    then invalid_arg "Fastws_async: max_idle must be positive");
+  check_options ~max_message_size ?hb ?max_idle ();
   let r, to_user = Pipe.create () in
   let from_user, w = Pipe.create () in
   let next_key =
@@ -498,6 +514,7 @@ let create
     ; of_frame
     ; to_user
     ; from_user
+    ; w
     ; flush_target = ref (Some writer)
     ; too_late = start_deadline ~from_user writer
     ; context = Scheduler.current_execution_context ()

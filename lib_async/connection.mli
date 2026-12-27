@@ -5,8 +5,19 @@ open Core
 open Async
 open Fastws
 
+(** Check the options that cannot take every value. {!create} checks them too, but
+    by then the handshake is done: call this before starting one.
+    @raise Invalid_argument if a value is wrong. *)
+val check_options
+  :  ?max_message_size:int
+  -> ?hb:Time_ns.Span.t
+  -> ?max_idle:Time_ns.Span.t
+  -> unit
+  -> unit
+
 (** The pipes the user reads and writes. The options are those that
-    {!Fastws_async} documents. *)
+    {!Fastws_async} documents.
+    @raise Invalid_argument as {!check_options} does. *)
 val create
   :  src:Logs.src
   -> ?monitor:Monitor.t

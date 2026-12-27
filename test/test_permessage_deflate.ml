@@ -194,7 +194,7 @@ let answers () =
   check "no context, ignored" false [ no_context ] [];
   check "no context, granted" true [ no_context ] [ no_context ];
   check "no context, not asked for" true [] [ no_context ];
-  check "our window limited, not offered" false [] [ client (Some "10") ];
+  check "our window limited, not offered" true [] [ client (Some "10") ];
   check "our window limited, offered" true [ client None ] [ client (Some "10") ];
   check "our window limited, smaller" true [ client (Some "10") ] [ client (Some "9") ];
   check "our window limited, larger" false [ client (Some "10") ] [ client (Some "12") ];
@@ -222,7 +222,8 @@ let promised_window () =
        (Deflate.of_answer ~offers:[ Deflate.extension_name, promise ]
           [ "client_max_window_bits", Some "15" ]));
   check int "the server's choice when offered" limited
-    (after ~offer:[ "client_max_window_bits", None ] promise)
+    (after ~offer:[ "client_max_window_bits", None ] promise);
+  check int "the server's own idea" limited (after ~offer:[] promise)
 ;;
 
 let () =

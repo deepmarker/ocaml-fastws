@@ -163,7 +163,9 @@ let of_params role params =
   Result.bind (Agreement.of_params ~is_offer:false params) ~f:(of_agreement role)
 ;;
 
-(* Whether the answer keeps to the offer (RFC 7692, section 7.1). *)
+(* Whether the answer keeps to the offer (RFC 7692, section 7.1). A server must not
+   limit our window when we did not offer that it may, but it is not one of the
+   answers a client must fail on, and it costs nothing to respect. *)
 let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
   let server_window_fits =
     match offer.server_max_window_bits, answer.server_max_window_bits with
@@ -173,8 +175,7 @@ let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
   in
   let client_window_fits =
     match offer.client_max_window_bits, answer.client_max_window_bits with
-    | _, None -> true
-    | None, Some _ -> false
+    | None, _ | _, None -> true
     | Some limit, Some bits -> bits <= limit
   in
   server_window_fits

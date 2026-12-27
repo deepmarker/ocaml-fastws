@@ -519,6 +519,14 @@ let limited_offer () =
       takes_compression ~extensions value >>| check bool value expected)
 ;;
 
+(* A server must not limit a window that the client did not offer to limit. Some do,
+   and it costs nothing to respect. *)
+let unoffered_window () =
+  Deferred.List.iter ~how:`Sequential [ "15"; "9" ] ~f:(fun bits ->
+    let value = "permessage-deflate; client_max_window_bits=" ^ bits in
+    takes_compression value >>| check bool value true)
+;;
+
 (* A sender that puts its lists together from parts leaves some empty, or splits
    Sec-WebSocket-Extensions across header lines (RFC 6455, section 9.1). *)
 let empty_elements () =
@@ -1060,6 +1068,48 @@ let flush_after_close () =
   Reader.close peer_in
 ;;
 
+(* A flush is about what was written before it, whatever comes behind. The messages
+   that are read together used to share one answer: that of the last. *)
+let flush_before_close () =
+  over_pipes Fn.id
+  >>= fun (conn, _, peer_in, peer_out) ->
+  let w = Fastws_async.w conn in
+  let check_flush what expected flush =
+    within what flush
+    >>| fun result ->
+    let to_string = function
+      | `Ok -> "flushed"
+      | `Reader_closed -> "closed"
+    in
+    check string what expected (to_string result)
+  in
+  Pipe.write_without_pushback w (text "one");
+  let of_one = Pipe.downstream_flushed w in
+  Pipe.write_without_pushback w (Fastws.Frame.String.close ());
+  let of_close = Pipe.downstream_flushed w in
+  Pipe.write_without_pushback w (text "too late");
+  let of_all = Pipe.downstream_flushed w in
+  within "the end of w" (Pipe.closed w)
+  >>= fun () ->
+  let once_closed = Pipe.downstream_flushed w in
+  check_flush "a message before the Close" "flushed" of_one
+  >>= fun () ->
+  check_flush "the Close" "flushed" of_close
+  >>= fun () ->
+  check_flush "a message behind it" "closed" of_all
+  >>= fun () ->
+  check_flush "asked once w is closed" "closed" once_closed
+  >>= fun () ->
+  check_flush "asked once the Close is out" "closed" (Pipe.downstream_flushed w)
+  >>= fun () ->
+  Writer.close peer_out
+  >>= fun () ->
+  within "the end" (Reader.contents peer_in)
+  >>= fun wire ->
+  check string "on the wire" "\x81\x03one\x88\x00" wire;
+  Reader.close peer_in
+;;
+
 (* A flush of [w] that the socket did not take whole used to count as one, when what
    was left was too little to wait for before writing more. *)
 let failed_flush size () =
@@ -1219,6 +1269,64 @@ let invalid_connection_args () =
     (fun () -> mk ~max_idle:Time_ns.Span.zero ())
 ;;
 
+(* An option that cannot be is the caller's mistake, and the peer hears nothing of
+   it: it used to be found once the handshake was done. *)
+let invalid_options_come_first () =
+  let zero = Time_ns.Span.zero in
+  Deferred.List.iter ~how:`Sequential
+    [ "hb must be positive", Some zero, None, None
+    ; "max_idle must be positive", None, Some zero, None
+    ; "max_message_size must be non-negative", None, None, Some (-1)
+    ]
+    ~f:(fun (why, hb, max_idle, max_message_size) ->
+      let why = "Fastws_async: " ^ why in
+      let raises what f =
+        check_raises (what ^ ": " ^ why) (Invalid_argument why) (fun () ->
+          don't_wait_for (Deferred.ignore_m (f ())))
+      in
+      raises "serve" (fun () ->
+        Fastws_async.Server.serve ?hb ?max_idle ?max_message_size
+          Tcp.Where_to_listen.of_port_chosen_by_os payload text (fun _ _ _ ->
+          Deferred.unit));
+      Unix.pipe (Info.of_string "from the peer")
+      >>= fun (`Reader from_peer, `Writer peer_out) ->
+      Unix.pipe (Info.of_string "to the peer")
+      >>= fun (`Reader peer_in, `Writer to_peer) ->
+      let r = Reader.create from_peer
+      and w = Writer.create to_peer
+      and peer_out = Writer.create peer_out in
+      Writer.write peer_out (upgrade ());
+      raises "accept" (fun () ->
+        Fastws_async.Server.accept ?hb ?max_idle ?max_message_size r w payload text);
+      let url = Uri.of_string "ws://localhost/" in
+      raises "connect" (fun () ->
+        Fastws_async.connect ?hb ?max_idle ?max_message_size url
+          (Async_uri.Chunk_reader.of_reader r)
+          w payload text);
+      check bool "the caller keeps its writer" true (Writer.is_open w);
+      Writer.close w
+      >>= fun () ->
+      within "what the peer gets" (Reader.contents (Reader.create peer_in))
+      >>= fun wire ->
+      check string "nothing" "" wire;
+      Writer.close peer_out
+      >>= fun () ->
+      Reader.close r
+      >>= fun () ->
+      let connections = ref 0 in
+      raw_server (fun w answer ->
+        incr connections;
+        Writer.write w answer)
+      >>= fun (server, _) ->
+      within "connect_or_error"
+        (Fastws_async.connect_or_error ?hb ?max_idle ?max_message_size payload text
+           (Uri.with_port url (Some (Tcp.Server.listening_on server))))
+      >>= fun result ->
+      check bool "an error" true (Or_error.is_error result);
+      check int "and no connection" 0 !connections;
+      Tcp.Server.close server)
+;;
+
 (* The end of the writer does not end such a reader. A peer that keeps its side
    open kept ours, for ever. *)
 let separate_reader () =
@@ -1287,7 +1395,27 @@ let unwritable_answer () =
   check string "the client" "HTTP/1.1 500 Internal Server Error" line;
   within "the application" (Ivar.read refused)
   >>= fun why ->
-  check bool "names the line" true (String.is_substring why ~substring:"Injected");
+  check bool "names the header" true (String.is_substring why ~substring:{|"X"|});
+  check bool "not its value" false (String.is_substring why ~substring:"Injected");
+  Tcp.Server.close server
+;;
+
+(* A token read from a file often ends with a newline. The error goes to the logs of
+   the application, where the token must not. *)
+let unwritable_credentials () =
+  let extra_headers = Httpun.Headers.of_list [ "Authorization", "Bearer secret\n" ] in
+  raw_server (fun w answer -> Writer.write w answer)
+  >>= fun (server, _) ->
+  within "the refusal"
+    (Fastws_async.connect_or_error ~extra_headers payload text (url server "/"))
+  >>= fun result ->
+  let why =
+    match result with
+    | Ok _ -> fail "a header with a newline was sent"
+    | Error e -> Error.to_string_hum e
+  in
+  check bool "names the header" true (String.is_substring why ~substring:"Authorization");
+  check bool "not its value" false (String.is_substring why ~substring:"secret");
   Tcp.Server.close server
 ;;
 
@@ -1334,6 +1462,7 @@ let () =
                close_crosses_an_invalid_one
            ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
            ; test_case "a flush across a Close" `Quick flush_after_close
+           ; test_case "a flush before a Close" `Quick flush_before_close
            ; test_case "a small flush that fails" `Quick (failed_flush 60_000)
            ; test_case "a large flush that fails" `Quick (failed_flush 300_000)
            ; test_case "what has ended is forgotten" `Quick (ended_is_forgotten ?hb:None)
@@ -1344,12 +1473,15 @@ let () =
                post_close_callbacks_suppressed
            ; test_case "bad server upgrade choices" `Quick bad_server_upgrade_choices
            ; test_case "invalid connection args" `Quick invalid_connection_args
+           ; test_case "invalid options come first" `Quick invalid_options_come_first
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
            ; test_case "bad answers" `Quick bad_answers
            ; test_case "the caller comes first" `Quick caller_comes_first
            ; test_case "compression offered with a limit" `Quick limited_offer
+           ; test_case "a limit not offered" `Quick unoffered_window
+           ; test_case "credentials that cannot be sent" `Quick unwritable_credentials
            ; test_case "empty elements in a list" `Quick empty_elements
            ; test_case "quoted extension params" `Quick quoted_extension_params
            ; test_case "the Host header" `Quick host_header
