@@ -7,12 +7,4 @@
   (language c)
   (names zlib_stubs))
  (c_library_flags (-lz))
- (libraries
-  digestif.c
-  base64
-  fastws
-  core
-  core_unix
-  async
-  logs
-  async-uri))
+ (libraries digestif.c base64 fastws core core_unix async logs async-uri))
