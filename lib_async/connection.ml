@@ -240,8 +240,9 @@ let end_with t close =
          [close_timeout] rather than truncating them to [last_words]. *)
       Deferred.any_unit [ (Pipe.downstream_flushed t.from_user >>| ignore); t.too_late ]
     else (
+      let from_user = t.from_user in
       let answered =
-        Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed t.from_user
+        Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed from_user
       in
       Clock_ns.with_timeout last_words answered >>| ignore)
   in

@@ -1172,6 +1172,40 @@ let ended_is_forgotten ?hb ?(keep_w = false) () =
   check int "still there" 0 (List.count (List.range 0 10) ~f:(Stdlib.Weak.check known))
 ;;
 
+(* An unread message at peer close may outlive the connection. *)
+let keeping_an_unread_message () =
+  let known = Stdlib.Weak.create 1 in
+  let connect () =
+    let strings, from_peer = Pipe.create () in
+    Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+    >>= fun (writer, _) ->
+    let mark = Bytes.create 1_000 in
+    Stdlib.Weak.set known 0 (Some mark);
+    let conn =
+      Fastws_async.of_initialized
+        ~on_pong:(fun _ -> Bytes.set mark 0 'x')
+        (Async_uri.Chunk_reader.of_string_pipe strings)
+        writer Httpun.Headers.empty payload text
+    in
+    let frame op s =
+      let header = Fastws.Header.create ~mask:"abcd" ~length:(String.length s) op in
+      Fastws.Frame.to_bytes { header; payload = s } |> Bytes.to_string
+    in
+    Pipe.write_without_pushback from_peer (frame Text "a" ^ frame Close "");
+    Pipe.close from_peer;
+    within "the writer closed" (Writer.close_finished writer)
+    >>| fun () -> Fastws_async.r conn
+  in
+  connect ()
+  >>= fun r ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 100)
+  >>= fun () ->
+  Gc.full_major ();
+  Gc.full_major ();
+  check bool "callback released" false (Stdlib.Weak.check known 0);
+  Pipe.to_list r >>| check (list string) "last message" [ "a" ]
+;;
+
 (* Pong does not fire after local close, and closing [w] inside [of_frame] suppresses
    [on_close] for a Close frame in the same chunk. *)
 let post_close_callbacks_suppressed () =
@@ -1466,6 +1500,7 @@ let () =
            ; test_case "a small flush that fails" `Quick (failed_flush 60_000)
            ; test_case "a large flush that fails" `Quick (failed_flush 300_000)
            ; test_case "what has ended is forgotten" `Quick (ended_is_forgotten ?hb:None)
+           ; test_case "keeping an unread message" `Quick keeping_an_unread_message
            ; test_case "keeping the closed w" `Quick (ended_is_forgotten ~keep_w:true)
            ; test_case "even before its first ping" `Quick
                (ended_is_forgotten ~hb:(Time_ns.Span.of_int_sec 3))
