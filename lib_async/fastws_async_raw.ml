@@ -5,12 +5,18 @@
 
 open Core
 open Async
-open Httpun
 open Fastws
 
+type response =
+  { version : string
+  ; status : int
+  ; reason : string
+  ; headers : (string * string) list
+  }
+
 type err =
-  [ `Connection_error of Client_connection.error
-  | `Invalid_response of Response.t
+  [ `Connection_error of [ `Exn of exn | `Malformed_response of string ]
+  | `Invalid_response of response
   | `Timeout
   ]
 
@@ -19,21 +25,20 @@ let to_error : err -> Error.t = function
   | `Invalid_response r ->
     Error.createf
       "websocket handshake refused: HTTP %d %s"
-      (Httpun.Status.to_code r.status)
+      r.status
       r.reason
   | `Connection_error (`Exn exn) -> Error.of_exn exn
   | `Connection_error (`Malformed_response msg) ->
     Error.createf "malformed websocket handshake response: %s" msg
-  | `Connection_error (`Invalid_response_body_length r) ->
-    Error.createf
-      "websocket handshake response has an invalid body length: HTTP %d"
-      (Httpun.Status.to_code r.status)
 ;;
 
 let to_or_error d = Deferred.Result.map_error d ~f:to_error
 
 let merge_headers h1 h2 =
-  Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
+  List.fold h1 ~init:h2 ~f:(fun headers (name, value) ->
+    if Option.is_some (Http_head.get headers name)
+    then headers
+    else headers @ [ name, value ])
 ;;
 
 (* The elements of a list, respecting quoted-strings (RFC 6455, section 9.1). A
@@ -85,15 +90,15 @@ let parse_extension s =
   | name :: params -> Some (name, List.map params ~f:parse_param)
 ;;
 
-let get_extensions (headers : Headers.t) =
-  Headers.get_multi headers "sec-websocket-extensions"
+let get_extensions headers =
+  Http_head.get_all headers "sec-websocket-extensions"
   |> List.concat_map ~f:(elements ~on:',')
   |> List.filter_map ~f:parse_extension
 ;;
 
 let set_extensions exts =
   match exts with
-  | [] -> Headers.empty
+  | [] -> []
   | _ ->
     let format_param (k, v) =
       match v with
@@ -108,11 +113,11 @@ let set_extensions exts =
         name ^ "; " ^ params_str
     in
     let value = String.concat ~sep:", " (List.map exts ~f:format_extension) in
-    Headers.of_list [ "sec-websocket-extensions", value ]
+    [ "sec-websocket-extensions", value ]
 ;;
 
 let tokens headers name =
-  Headers.get_multi headers name |> List.concat_map ~f:(elements ~on:',')
+  Http_head.get_all headers name |> List.concat_map ~f:(elements ~on:',')
 ;;
 
 let has_token headers name token =
@@ -126,7 +131,7 @@ let accept_proof key =
 
 (* The compression a server's answer agrees to, if any. It may only accept what
    was offered (RFC 6455, section 4.1). *)
-let agreed_deflate ~offers (headers : Headers.t) =
+let agreed_deflate ~offers headers =
   match get_extensions headers with
   | [] -> Ok None
   | [ (name, params) ] when String.Caseless.equal name Permessage_deflate.extension_name
@@ -136,12 +141,12 @@ let agreed_deflate ~offers (headers : Headers.t) =
 
 (* What a client must check before it takes the connection for a WebSocket
    (RFC 6455, section 4.1). *)
-let check_response ~nonce ~offers ~protocols (r : Response.t) =
+let check_response ~nonce ~offers ~protocols (r : response) =
   let check ok why = if ok then Ok () else Error why in
   let open Result.Let_syntax in
   let%bind () =
     match r.version, r.status with
-    | { major = 1; minor = 1 }, `Switching_protocols -> Ok ()
+    | "HTTP/1.1", 101 -> Ok ()
     | _ -> Error "not a 101"
   in
   let%bind () =
@@ -154,13 +159,13 @@ let check_response ~nonce ~offers ~protocols (r : Response.t) =
      Protocol at most once. Sec-WebSocket-Extensions may span multiple header
      lines (section 9.1). *)
   let%bind () =
-    match Headers.get_multi r.headers "sec-websocket-accept" with
+    match Http_head.get_all r.headers "sec-websocket-accept" with
     | [ proof ] ->
       check (String.equal proof (accept_proof nonce)) "wrong Sec-WebSocket-Accept"
     | _ -> Error "expected one Sec-WebSocket-Accept"
   in
   let%bind () =
-    match Headers.get_multi r.headers "sec-websocket-protocol" with
+    match Http_head.get_all r.headers "sec-websocket-protocol" with
     | [] -> Ok ()
     | [ protocol ] ->
       check
@@ -177,7 +182,7 @@ let max_response_head = 64 * 1024
 (* [Int.of_string] would take 0x65 too. *)
 let parse_status code =
   match String.length code = 3 && String.for_all code ~f:Char.is_digit with
-  | true -> Option.try_with (fun () -> Httpun.Status.of_code (Int.of_string code))
+  | true -> Some (Int.of_string code)
   | false -> None
 ;;
 
@@ -187,17 +192,21 @@ let parse_response ({ first_line; headers } : Http_head.t) =
   in
   match String.split first_line ~on:' ' with
   | version :: code :: reason ->
-    (match Option.try_with (fun () -> Version.of_string version), parse_status code with
-     | Some version, Some status ->
-       let reason = String.concat ~sep:" " reason in
-       Ok { Response.version; status; reason; headers }
+    (match String.is_prefix version ~prefix:"HTTP/", parse_status code with
+     | true, Some status ->
+       Ok { version; status; reason = String.concat ~sep:" " reason; headers }
      | _ -> malformed ())
   | _ -> malformed ()
 ;;
 
-let check_answer src ~nonce ~offers ~protocols (r : Response.t) =
-  let pp ppf (r : Response.t) =
-    Response.pp_hum ppf { r with headers = Headers.remove r.headers "set-cookie" }
+let check_answer src ~nonce ~offers ~protocols (r : response) =
+  let pp ppf (r : response) =
+    let headers =
+      List.filter r.headers ~f:(fun (name, _) ->
+        not (String.Caseless.equal name "set-cookie"))
+    in
+    let headers = [%sexp (headers : (string * string) list)] in
+    Format.fprintf ppf "%s %d %s %a" r.version r.status r.reason Sexp.pp_hum headers
   in
   Logs.debug ~src (fun m -> m "%a" pp r);
   match check_response ~nonce ~offers ~protocols r with
@@ -228,7 +237,7 @@ let host_header url =
 ;;
 
 let handshake
-      ?(extra_headers = Headers.empty)
+      ?(extra_headers = [])
       ?(extensions = [ Permessage_deflate.extension_name, None ])
       ?protocols
       src
@@ -240,7 +249,7 @@ let handshake
   let headers =
     let extensions = Option.some_if (not (List.is_empty extensions)) extensions in
     merge_headers
-      (Headers.add_list extra_headers (host_header url))
+      (extra_headers @ host_header url)
       (Fastws.headers ?extensions ?protocols nonce)
   in
   let first_line = sprintf "GET %s HTTP/1.1" (Uri.path_and_query url) in
@@ -249,7 +258,7 @@ let handshake
     m
       "GET %s, headers: %s"
       (Uri.path url)
-      (String.concat ~sep:", " (List.map (Headers.to_list headers) ~f:fst)));
+      (String.concat ~sep:", " (List.map headers ~f:fst)));
   match Http_head.write w { first_line; headers } with
   | Error why -> return (Error (`Connection_error (`Exn (Invalid_argument why))))
   | Ok () ->

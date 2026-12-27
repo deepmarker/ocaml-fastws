@@ -71,21 +71,14 @@ let string_of_exts exts =
 ;;
 
 let headers ?extensions ?protocols nonce =
-  let open Httpun_types in
-  let h =
-    Headers.of_list
-      [ "Upgrade", "websocket"
-      ; "Connection", "Upgrade"
-      ; "Sec-WebSocket-Key", nonce
-      ; "Sec-WebSocket-Version", "13"
-      ]
-  in
-  let h =
-    Option.fold protocols ~none:h ~some:(fun ps ->
-      Headers.add h "Sec-WebSocket-Protocol" (String.concat ", " ps))
-  in
-  Option.fold extensions ~none:h ~some:(fun exts ->
-    Headers.add h "Sec-WebSocket-Extensions" (string_of_exts exts))
+  let optional name value = Option.map (fun v -> name, v) value |> Option.to_list in
+  [ "Upgrade", "websocket"
+  ; "Connection", "Upgrade"
+  ; "Sec-WebSocket-Key", nonce
+  ; "Sec-WebSocket-Version", "13"
+  ]
+  @ optional "Sec-WebSocket-Protocol" (Option.map (String.concat ", ") protocols)
+  @ optional "Sec-WebSocket-Extensions" (Option.map string_of_exts extensions)
 ;;
 
 module Status = Status

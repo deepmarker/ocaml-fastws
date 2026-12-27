@@ -7,7 +7,6 @@
   (language c)
   (names zlib_reset_stubs))
  (libraries
-  httpun
   digestif.c
   base64
   fastws

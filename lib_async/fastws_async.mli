@@ -5,7 +5,6 @@
 
 open Core
 open Async
-open Httpun
 open Fastws
 
 (** What a connection runs over, kept so that whoever holds the connection can
@@ -127,7 +126,7 @@ val of_initialized
   -> ?max_idle:Time_ns.Span.t
   -> Async_uri.Chunk_reader.t
   -> Writer.t
-  -> Headers.t
+  -> (string * string) list
   -> (Frame.t -> 'a)
   -> ('b -> Frame.t)
   -> ('a, 'b) t
@@ -150,7 +149,7 @@ val connect
   -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
-  -> ?extra_headers:Headers.t
+  -> ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?monitor:Monitor.t
@@ -171,7 +170,7 @@ val with_connection
   -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
-  -> ?extra_headers:Headers.t
+  -> ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?monitor:Monitor.t
@@ -191,7 +190,7 @@ val with_connection'
   -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
-  -> ?extra_headers:Headers.t
+  -> ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?monitor:Monitor.t
@@ -217,7 +216,7 @@ val connect_or_result
   -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
-  -> ?extra_headers:Headers.t
+  -> ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?monitor:Monitor.t
@@ -236,7 +235,7 @@ val connect_or_error
   -> ?max_message_size:int
   -> ?on_pong:(Time_ns.t option -> unit)
   -> ?on_close:(Close_frame.t -> unit)
-  -> ?extra_headers:Headers.t
+  -> ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?monitor:Monitor.t
@@ -255,7 +254,7 @@ val connect_or_error
 module Server : sig
   type request =
     { target : string (** path and query of the upgrade request *)
-    ; headers : Httpun.Headers.t
+    ; headers : (string * string) list
     }
 
   (** Read the client's upgrade request from [r], check it, and answer on [w]:

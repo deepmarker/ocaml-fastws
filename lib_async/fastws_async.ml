@@ -129,7 +129,7 @@ let of_initialized
 module Server = struct
   type request =
     { target : string
-    ; headers : Httpun.Headers.t
+    ; headers : Http_head.headers
     }
 
   (* The whole request head, request line and header lines, is bounded: an
@@ -139,9 +139,7 @@ module Server = struct
   let default_handshake_timeout = Time_ns.Span.of_int_sec 10
 
   let write_response w ~status ~headers =
-    Http_head.write
-      w
-      { first_line = "HTTP/1.1 " ^ status; headers = Httpun.Headers.of_list headers }
+    Http_head.write w { first_line = "HTTP/1.1 " ^ status; headers }
   ;;
 
   (* A refused request is answered, not dropped: a client learns why. *)
@@ -162,7 +160,7 @@ module Server = struct
 
   (* The value of a header that must be there once. *)
   let single headers name =
-    match Httpun.Headers.get_multi headers name with
+    match Http_head.get_all headers name with
     | [ value ] -> Ok value
     | [] -> Error (`Bad ("missing " ^ name))
     | _ :: _ :: _ -> Error (`Bad ("more than one " ^ name))
@@ -194,7 +192,7 @@ module Server = struct
       must (has_token headers "connection" "upgrade") "missing Connection: Upgrade"
     in
     let%bind () =
-      match Httpun.Headers.get_multi headers "sec-websocket-version" with
+      match Http_head.get_all headers "sec-websocket-version" with
       | [ "13" ] -> Ok ()
       | _ -> Error `Version
     in
@@ -234,7 +232,7 @@ module Server = struct
              ]
              @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
                [ "Sec-WebSocket-Protocol", p ])
-             @ Httpun.Headers.to_list extensions
+             @ extensions
              @ extra_headers)
       in
       (match response with

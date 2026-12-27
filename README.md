@@ -106,7 +106,7 @@ What only the application can do:
 
 ## Building
 
-The project pins [async-uri] to `3ac95fe` so TLS can finish sending the
+The project pins [async-uri] to `b1faee3` so TLS can finish sending the
 last WebSocket frames before closing the socket.
 
 ```sh

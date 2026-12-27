@@ -17,10 +17,10 @@
 
 ; Keep in sync with fastws-async.opam.template until the TLS close fix is released.
 (pin
- (url "git+https://github.com/vbmithr/async-uri.git#3ac95fed59620f50a10293a204affbc3a4f4d68a")
+ (url "git+https://github.com/vbmithr/async-uri.git#b1faee3824a4a1438c00950a6c1b75ae284829ad")
  (package
   (name async-uri)
-  (version 0.6.0+git.3ac95fe)))
+  (version 0.6.0+git.b1faee3)))
 
 (package
  (name fastws)
@@ -31,7 +31,6 @@
   sexplib
   ppx_sexp_conv
   faraday
-  httpun-types
   (alcotest :with-test))
  (tags
   (websocket async)))
@@ -43,7 +42,6 @@
   ocaml
   (fastws
    (= :version))
-  httpun
   digestif
   (base64
    (>= 3.0.0))

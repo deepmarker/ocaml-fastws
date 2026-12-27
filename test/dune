@@ -53,19 +53,11 @@
  (modules test_liveness)
  (preprocess
   (pps ppx_jane))
- (libraries core async httpun fastws fastws-async))
+ (libraries core async fastws fastws-async))
 
 (test
  (name test_server)
  (modules test_server)
  (preprocess
   (pps ppx_jane))
- (libraries
-  core
-  async
-  async-uri
-  httpun
-  fastws
-  fastws-async
-  alcotest
-  alcotest-async))
+ (libraries core async async-uri fastws fastws-async alcotest alcotest-async))

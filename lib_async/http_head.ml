@@ -1,9 +1,18 @@
 open Core
 open Async
 
+type headers = (string * string) list
+
+let get headers name = List.Assoc.find headers name ~equal:String.Caseless.equal
+
+let get_all headers name =
+  List.filter_map headers ~f:(fun (n, value) ->
+    Option.some_if (String.Caseless.equal n name) value)
+;;
+
 type t =
   { first_line : string
-  ; headers : Httpun.Headers.t
+  ; headers : headers
   }
 
 (* The end of the blank line that ends the head, looking for it from [from].
@@ -55,8 +64,7 @@ let parse head =
   | first_line :: header_lines when is_clean first_line ->
     List.map header_lines ~f:parse_header
     |> Result.all
-    |> Result.map ~f:(fun headers ->
-      { first_line; headers = Httpun.Headers.of_list headers })
+    |> Result.map ~f:(fun headers -> { first_line; headers })
   | line :: _ -> Error (sprintf "malformed first line %S" (String.prefix line 80))
   | [] -> Error "empty"
 ;;
@@ -87,9 +95,8 @@ let read ~max_bytes r =
 ;;
 
 let write w { first_line; headers } =
-  let header_list = Httpun.Headers.to_list headers in
   let bad_header =
-    List.find_map header_list ~f:(fun (name, value) ->
+    List.find_map headers ~f:(fun (name, value) ->
       if not (is_token name)
       then Some (sprintf "invalid header name %S" name)
       else if not (is_clean value)
@@ -107,7 +114,7 @@ let write w { first_line; headers } =
     | None ->
       Writer.write w first_line;
       Writer.write w "\r\n";
-      List.iter header_list ~f:(fun (name, value) ->
+      List.iter headers ~f:(fun (name, value) ->
         Writer.write w name;
         Writer.write w ": ";
         Writer.write w value;

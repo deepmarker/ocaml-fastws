@@ -5,11 +5,18 @@
 
 open Core
 open Async
-open Httpun
+
+(** What a server answered to a handshake. *)
+type response =
+  { version : string
+  ; status : int
+  ; reason : string
+  ; headers : (string * string) list
+  }
 
 type err =
-  [ `Connection_error of Client_connection.error
-  | `Invalid_response of Response.t
+  [ `Connection_error of [ `Exn of exn | `Malformed_response of string ]
+  | `Invalid_response of response
   | `Timeout
   ]
 
@@ -20,7 +27,7 @@ val to_or_error : ('a, err) Deferred.Result.t -> 'a Deferred.Or_error.t
     server has [timeout] to answer. The result is the compression agreed on, if
     any. On an error the reader and the writer are closed. *)
 val connect
-  :  ?extra_headers:Headers.t
+  :  ?extra_headers:(string * string) list
   -> ?extensions:(string * string option) list
   -> ?protocols:string list
   -> ?timeout:Time_ns.Span.t
@@ -30,14 +37,14 @@ val connect
   -> Writer.t
   -> (Permessage_deflate.t option, err) Deferred.Result.t
 
-val get_extensions : Headers.t -> (string * (string * string option) list) list
-val set_extensions : (string * (string * string option) list) list -> Headers.t
+val get_extensions : (string * string) list -> (string * (string * string option) list) list
+val set_extensions : (string * (string * string option) list) list -> (string * string) list
 
 (** The elements of a comma-separated header, over all the lines that have it. *)
-val tokens : Headers.t -> string -> string list
+val tokens : (string * string) list -> string -> string list
 
 (** Whether [token] is one of {!tokens}, whatever its case. *)
-val has_token : Headers.t -> string -> string -> bool
+val has_token : (string * string) list -> string -> string -> bool
 
 (** The [Sec-WebSocket-Accept] a server answers to a [Sec-WebSocket-Key]. *)
 val accept_proof : string -> string

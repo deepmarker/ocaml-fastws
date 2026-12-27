@@ -11,7 +11,6 @@ depends: [
   "dune" {>= "3.17"}
   "ocaml"
   "fastws" {= version}
-  "httpun"
   "digestif"
   "base64" {>= "3.0.0"}
   "camlzip" {>= "1.12"}
@@ -43,5 +42,5 @@ build: [
 ]
 dev-repo: "git+https://github.com/deepmarker/ocaml-fastws.git"
 pin-depends: [
-  [ "async-uri.0.6.0+git.3ac95fe" "git+https://github.com/vbmithr/async-uri.git#3ac95fed59620f50a10293a204affbc3a4f4d68a" ]
+  [ "async-uri.0.6.0+git.b1faee3" "git+https://github.com/vbmithr/async-uri.git#b1faee3824a4a1438c00950a6c1b75ae284829ad" ]
 ]

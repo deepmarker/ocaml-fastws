@@ -248,7 +248,7 @@ let read_error_ends_the_pipe () =
   let conn =
     Fastws_async.of_initialized ~monitor
       (Async_uri.Chunk_reader.of_reader reader)
-      writer (Httpun.Headers.of_list []) payload text
+      writer [] payload text
   in
   Clock_ns.with_timeout (Time_ns.Span.of_int_sec 2) (Pipe.read (Fastws_async.r conn))
   >>= fun r ->
@@ -279,7 +279,7 @@ let status server request =
 let authorization () =
   let handled = ref 0 in
   let authorize (r : Fastws_async.Server.request) =
-    match Httpun.Headers.get r.headers "origin" with
+    match List.Assoc.find r.headers "origin" ~equal:String.Caseless.equal with
     | Some "https://good.example" -> Deferred.Or_error.ok_unit
     | _ -> Deferred.Or_error.error_string "origin"
   in
@@ -362,7 +362,7 @@ let compressed_echo () =
   Fastws_async.Server.serve ~deflate:true Tcp.Where_to_listen.of_port_chosen_by_os payload
     text (fun _ (request : Fastws_async.Server.request) conn ->
     check (option string) "offered by default" (Some "permessage-deflate")
-      (Httpun.Headers.get request.headers "sec-websocket-extensions");
+      (List.Assoc.find request.headers "sec-websocket-extensions" ~equal:String.Caseless.equal);
     Pipe.transfer_id (Fastws_async.r conn) (Fastws_async.w conn))
   >>= fun server ->
   Fastws_async.connect_or_error payload text (url server "/")
@@ -406,7 +406,7 @@ let large_messages_wait reader () =
   >>= fun (writer, _) ->
   let conn =
     Fastws_async.of_initialized ~max_message_size:size reader writer
-      (Httpun.Headers.of_list [ "Sec-WebSocket-Extensions", "permessage-deflate" ])
+      [ "Sec-WebSocket-Extensions", "permessage-deflate" ]
       payload text
   in
   let r = Fastws_async.r conn in
@@ -549,7 +549,7 @@ let empty_elements () =
 (* Quoted parameters with commas or semicolons do not break extension parsing. *)
 let quoted_extension_params () =
   let headers =
-    Httpun.Headers.of_list
+    
       [ "Sec-WebSocket-Extensions"
       , {|x-other; p="a,b;c", permessage-deflate; server_max_window_bits="10"|}
       ]
@@ -1046,7 +1046,7 @@ let over_pipes to_frame =
   let conn =
     Fastws_async.of_initialized
       (Async_uri.Chunk_reader.of_reader r)
-      (Writer.create to_peer) Httpun.Headers.empty payload to_frame
+      (Writer.create to_peer) [] payload to_frame
   in
   conn, r, Reader.create peer_in, Writer.create peer_out
 ;;
@@ -1154,7 +1154,7 @@ let ended_is_forgotten ?hb ?(keep_w = false) () =
       Fastws_async.of_initialized ?hb
         ~on_close:(fun _ -> Bytes.set knows 0 'x')
         (Async_uri.Chunk_reader.of_reader (Reader.create from_peer))
-        writer Httpun.Headers.empty payload text
+        writer [] payload text
     in
     if keep_w then held := Fastws_async.w conn :: !held;
     Unix.close peer_out
@@ -1185,7 +1185,7 @@ let keeping_an_unread_message () =
       Fastws_async.of_initialized
         ~on_pong:(fun _ -> Bytes.set mark 0 'x')
         (Async_uri.Chunk_reader.of_string_pipe strings)
-        writer Httpun.Headers.empty payload text
+        writer [] payload text
     in
     let frame op s =
       let header = Fastws.Header.create ~mask:"abcd" ~length:(String.length s) op in
@@ -1217,7 +1217,7 @@ let post_close_callbacks_suppressed () =
     Fastws_async.of_initialized
       ~on_pong:(fun _ -> incr on_pong_calls)
       (Async_uri.Chunk_reader.of_string_pipe strings)
-      writer Httpun.Headers.empty payload text
+      writer [] payload text
   in
   Scheduler.yield ()
   >>= fun () ->
@@ -1247,7 +1247,7 @@ let post_close_callbacks_suppressed () =
     Fastws_async.of_initialized
       ~on_close:(fun _ -> incr on_close_calls)
       (Async_uri.Chunk_reader.of_string_pipe strings2)
-      writer2 Httpun.Headers.empty of_frame text
+      writer2 [] of_frame text
   in
   conn_ref := Some conn2;
   Scheduler.yield ()
@@ -1290,7 +1290,7 @@ let invalid_connection_args () =
     ignore
       (Fastws_async.of_initialized ?hb ?max_idle ?max_message_size
          (Async_uri.Chunk_reader.of_string_pipe strings)
-         writer Httpun.Headers.empty payload text)
+         writer [] payload text)
   in
   check_raises "negative max_message_size"
     (Invalid_argument "Fastws_async: max_message_size must be non-negative")
@@ -1437,7 +1437,7 @@ let unwritable_answer () =
 (* A token read from a file often ends with a newline. The error goes to the logs of
    the application, where the token must not. *)
 let unwritable_credentials () =
-  let extra_headers = Httpun.Headers.of_list [ "Authorization", "Bearer secret\n" ] in
+  let extra_headers =  [ "Authorization", "Bearer secret\n" ] in
   raw_server (fun w answer -> Writer.write w answer)
   >>= fun (server, _) ->
   within "the refusal"

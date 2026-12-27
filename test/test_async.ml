@@ -104,7 +104,7 @@ let close_callback () =
   let conn =
     Fastws_async.of_initialized ~on_close:(Ivar.fill_if_empty received)
       (Async_uri.Chunk_reader.of_reader client_reader)
-      client_writer Httpun.Headers.empty Fn.id Fn.id
+      client_writer [] Fn.id Fn.id
   in
   let r = Fastws_async.r conn
   and w = Fastws_async.w conn in

@@ -27,6 +27,11 @@ Behaviour to watch when upgrading:
   the handshake: `Raw.connect` returns the compression agreed on instead of
   pipes, and `Raw.of_initialized` is gone.
 
+- **Breaking:** the httpun types are gone. Headers are `(string * string) list`,
+  and `Raw.err` has a `Raw.response` of its own, whose status is an integer.
+  `` `Connection_error `` no longer has `` `Invalid_response_body_length ``, which
+  never happened.
+
 Fixed:
 
 - Masking keys and `Sec-WebSocket-Key` came from OCaml's unseeded generator, the

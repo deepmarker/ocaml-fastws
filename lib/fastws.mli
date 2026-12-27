@@ -26,7 +26,7 @@ val headers
   :  ?extensions:(string * string option) list
   -> ?protocols:string list
   -> string
-  -> Httpun_types.Headers.t
+  -> (string * string) list
 
 module Status : sig
   type t =

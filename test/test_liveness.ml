@@ -22,7 +22,7 @@ let with_peer ?hb ?max_idle f =
   let conn =
     Fastws_async.of_initialized ?hb ?max_idle
       (Async_uri.Chunk_reader.of_reader reader)
-      writer (Httpun.Headers.of_list []) Fn.id Fn.id
+      writer [] Fn.id Fn.id
   in
   (* Drain both directions. Outbound, or the connection's own pings fill the
      pipe and the test blocks on pushback instead of testing anything.

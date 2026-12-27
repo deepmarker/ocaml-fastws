@@ -4,9 +4,16 @@
 open Core
 open Async
 
+type headers = (string * string) list
+
+(** The value of the first header of this name, whatever its case. *)
+val get : headers -> string -> string option
+
+val get_all : headers -> string -> string list
+
 type t =
   { first_line : string
-  ; headers : Httpun.Headers.t
+  ; headers : headers
   }
 
 (** Read a head of at most [max_bytes], and nothing after it. An error says what
