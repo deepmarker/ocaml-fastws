@@ -1035,7 +1035,7 @@ let peer_reads_nothing () =
   >>= fun () -> Tcp.Server.close server
 ;;
 
-(* A server's connection over two pipes, as with [Async_uri.listen_ssl], and the
+(* A server's connection over two pipes, and the
    peer's ends of them. *)
 let over_pipes to_frame =
   Unix.pipe (Info.of_string "from the peer")
