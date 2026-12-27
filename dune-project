@@ -15,6 +15,13 @@
 
 (documentation https://deepmarker.github.io/fastws)
 
+; Keep in sync with fastws-async.opam.template until the TLS close fix is released.
+(pin
+ (url "git+https://github.com/vbmithr/async-uri.git#3ac95fed59620f50a10293a204affbc3a4f4d68a")
+ (package
+  (name async-uri)
+  (version 0.6.0+git.3ac95fe)))
+
 (package
  (name fastws)
  (synopsis "Fast websocket library")
@@ -45,7 +52,8 @@
   core_unix
   async
   logs
-  async-uri
+  (async-uri
+   (> 0.6.0))
   ppx_jane
   (alcotest :with-test)
   (alcotest-async :with-test)
