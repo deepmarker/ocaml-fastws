@@ -14,5 +14,6 @@ type t =
 val read : max_bytes:int -> Async_uri.Chunk_reader.t -> (t, string) Deferred.Result.t
 
 (** Write a head. An error, and nothing written, when [w] is closed, or when a line
-    has a control character: it would let whoever chose its content add lines. *)
+    has a control character: it would let whoever chose its content add lines. The
+    error names the header at fault, and leaves out its value. *)
 val write : Writer.t -> t -> (unit, string) Result.t

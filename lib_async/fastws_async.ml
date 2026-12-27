@@ -52,6 +52,7 @@ let connect
       of_frame
       to_frame
   =
+  Connection.check_options ~max_message_size ?hb ?max_idle ();
   connect ?timeout ?extra_headers ?extensions ?protocols src url r w
   >>|? fun deflate ->
   let r, w =
@@ -259,6 +260,7 @@ module Server = struct
         of_frame
         to_frame
     =
+    Connection.check_options ?max_message_size ?hb ?max_idle ();
     let r = Async_uri.Chunk_reader.of_reader r in
     let connection extensions =
       of_initialized
@@ -339,6 +341,7 @@ module Server = struct
         to_frame
         handler
     =
+    Connection.check_options ?max_message_size ?hb ?max_idle ();
     let on_handler_error addr exn =
       Logs.err ~src (fun m ->
         m "%s: handler raised: %a" (Socket.Address.Inet.to_string addr) Exn.pp exn)
@@ -479,6 +482,7 @@ let connect_or_result
       to_frame
       url
   =
+  Connection.check_options ?max_message_size ?hb ?max_idle ();
   let started = Time_ns.now () in
   let timed_out = Ivar.create () in
   let interrupt = Option.map timeout ~f:(fun _ -> Ivar.read timed_out) in

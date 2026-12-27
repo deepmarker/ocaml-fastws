@@ -45,6 +45,8 @@
    (= :version))
   httpun
   digestif
+  (base64
+   (>= 3.0.0))
   (camlzip
    (>= 1.12))
   uri-sexp

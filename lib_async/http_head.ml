@@ -93,7 +93,9 @@ let write w { first_line; headers } =
       if not (is_token name)
       then Some (sprintf "invalid header name %S" name)
       else if not (is_clean value)
-      then Some (sprintf "a control character in %S" (name ^ ": " ^ value))
+      then
+        (* Not the value, which may be a credential: errors end up in logs. *)
+        Some (sprintf "a control character in the value of %S" name)
       else None)
   in
   if not (is_clean first_line)

@@ -105,7 +105,11 @@ val close : (_, _) t -> unit
     produces the data, so it attests to the library and not to the feed behind
     it. [hb] therefore keeps the socket warm and is not evidence of life, and
     a deadline here has to be sized against the venue's own application-level
-    heartbeat rather than against [hb]. *)
+    heartbeat rather than against [hb].
+
+    [hb] and [max_idle] must be positive, and [max_message_size] must not be
+    negative. The functions below raise [Invalid_argument] otherwise, before they
+    read or send anything, but for {!connect_or_error}, which gives the error. *)
 
 (** The {b server} side of a connection whose handshake is already done, by an
     HTTP server for instance: what it sends is not masked, and what it receives
