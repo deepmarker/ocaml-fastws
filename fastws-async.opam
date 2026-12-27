@@ -19,7 +19,7 @@ depends: [
   "core_unix"
   "async"
   "logs"
-  "async-uri"
+  "async-uri" {> "0.6.0"}
   "ppx_jane"
   "alcotest" {with-test}
   "alcotest-async" {with-test}
@@ -41,3 +41,6 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/deepmarker/ocaml-fastws.git"
+pin-depends: [
+  [ "async-uri.0.6.0+git.3ac95fe" "git+https://github.com/vbmithr/async-uri.git#3ac95fed59620f50a10293a204affbc3a4f4d68a" ]
+]

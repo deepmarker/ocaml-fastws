@@ -1,0 +1,3 @@
+pin-depends: [
+  [ "async-uri.0.6.0+git.3ac95fe" "git+https://github.com/vbmithr/async-uri.git#3ac95fed59620f50a10293a204affbc3a4f4d68a" ]
+]
