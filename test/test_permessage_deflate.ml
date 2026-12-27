@@ -184,14 +184,20 @@ let answers () =
   check "nothing asked" true [] [];
   check "a window not asked for" true [] [ server "12" ];
   check "the window asked for" true [ server "10" ] [ server "10" ];
+  check "quoted window" true [] [ server "\"10\"" ];
+  check "open quote" false [] [ server "\"10" ];
+  check "close quote" false [] [ server "10\"" ];
+  check "double quotes" false [] [ server "\"\"10\"\"" ];
   check "a smaller one" true [ server "10" ] [ server "9" ];
   check "a larger one" false [ server "10" ] [ server "12" ];
   check "the window asked for, ignored" false [ server "10" ] [];
   check "no context, ignored" false [ no_context ] [];
   check "no context, granted" true [ no_context ] [ no_context ];
   check "no context, not asked for" true [] [ no_context ];
-  check "our window limited, not offered" true [] [ client (Some "10") ];
+  check "our window limited, not offered" false [] [ client (Some "10") ];
   check "our window limited, offered" true [ client None ] [ client (Some "10") ];
+  check "our window limited, smaller" true [ client (Some "10") ] [ client (Some "9") ];
+  check "our window limited, larger" false [ client (Some "10") ] [ client (Some "12") ];
   let offers = [ "x-other", []; Deflate.extension_name, [ server "10" ] ] in
   let of_other = Deflate.of_answer ~offers [] in
   Alcotest.check bool "what another extension offers" true (Result.is_error of_other)
@@ -211,9 +217,12 @@ let promised_window () =
     |> size
   in
   check int "no word of it in the answer" limited (after ~offer:promise []);
-  check int "a larger one in the answer" limited
-    (after ~offer:promise [ "client_max_window_bits", Some "15" ]);
-  check int "the server's own idea" limited (after ~offer:[] promise)
+  check bool "a larger one in the answer is refused" true
+    (Result.is_error
+       (Deflate.of_answer ~offers:[ Deflate.extension_name, promise ]
+          [ "client_max_window_bits", Some "15" ]));
+  check int "the server's choice when offered" limited
+    (after ~offer:[ "client_max_window_bits", None ] promise)
 ;;
 
 let () =

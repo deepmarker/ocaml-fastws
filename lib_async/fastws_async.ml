@@ -204,33 +204,41 @@ module Server = struct
   (* The 101 and the connection behind it. The application chose some of its
      headers, and may have chosen one that cannot be written. *)
   let upgrade ~protocol ~deflate ~extra_headers ~connection w (request, key) =
-    let subprotocol = protocol (tokens request.headers "sec-websocket-protocol") in
-    let extensions =
-      if deflate
-      then
-        Permessage_deflate.accept (get_extensions request.headers)
-        |> Option.map ~f:(fun params -> Permessage_deflate.extension_name, params)
-        |> Option.to_list
-      else []
-    in
-    let extensions = set_extensions extensions in
-    let response =
-      write_response
+    let offered_protocols = tokens request.headers "sec-websocket-protocol" in
+    let subprotocol = protocol offered_protocols in
+    match subprotocol with
+    | Some chosen when not (List.mem offered_protocols chosen ~equal:String.equal) ->
+      refuse
         w
-        ~status:"101 Switching Protocols"
-        ~headers:
-          ([ "Upgrade", "websocket"
-           ; "Connection", "Upgrade"
-           ; "Sec-WebSocket-Accept", accept_proof key
-           ]
-           @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
-             [ "Sec-WebSocket-Protocol", p ])
-           @ Httpun.Headers.to_list extensions
-           @ extra_headers)
-    in
-    match response with
-    | Ok () -> Deferred.Or_error.return (request, connection extensions)
-    | Error why -> refuse w ~status:"500 Internal Server Error" (Error.of_string why)
+        ~status:"500 Internal Server Error"
+        (Error.createf "selected subprotocol %S was not offered by client" chosen)
+    | _ ->
+      let extensions =
+        if deflate
+        then
+          Permessage_deflate.accept (get_extensions request.headers)
+          |> Option.map ~f:(fun params -> Permessage_deflate.extension_name, params)
+          |> Option.to_list
+        else []
+      in
+      let extensions = set_extensions extensions in
+      let response =
+        write_response
+          w
+          ~status:"101 Switching Protocols"
+          ~headers:
+            ([ "Upgrade", "websocket"
+             ; "Connection", "Upgrade"
+             ; "Sec-WebSocket-Accept", accept_proof key
+             ]
+             @ Option.value_map subprotocol ~default:[] ~f:(fun p ->
+               [ "Sec-WebSocket-Protocol", p ])
+             @ Httpun.Headers.to_list extensions
+             @ extra_headers)
+      in
+      (match response with
+       | Ok () -> Deferred.Or_error.return (request, connection extensions)
+       | Error why -> refuse w ~status:"500 Internal Server Error" (Error.of_string why))
   ;;
 
   let accept
@@ -472,14 +480,19 @@ let connect_or_result
       url
   =
   let started = Time_ns.now () in
+  let timed_out = Ivar.create () in
+  let interrupt = Option.map timeout ~f:(fun _ -> Ivar.read timed_out) in
+  let close_transport r w =
+    Writer.close ~force_close:Deferred.unit w
+    >>= fun () -> Async_uri.Chunk_reader.close r
+  in
   (* What the handshake has left once the socket is open. *)
   let left timeout = Time_ns.(Span.( - ) timeout (diff (now ()) started)) in
   let handshake ({ s; tls; r; w } : Async_uri.Chunked.t) =
     let timeout = Option.map timeout ~f:left in
     match timeout with
     | Some timeout when Time_ns.Span.( <= ) timeout Time_ns.Span.zero ->
-      Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
-      >>| fun () -> Error `Timeout
+      close_transport r w >>| fun () -> Error `Timeout
     | _ ->
       Monitor.try_with ~extract_exn:true (fun () ->
         connect
@@ -501,14 +514,12 @@ let connect_or_result
           of_frame
           to_frame)
       >>= (function
-       | Error exn ->
-         Deferred.all_unit [ Writer.close w; Async_uri.Chunk_reader.close r ]
-         >>= fun () -> raise exn
+       | Error exn -> close_transport r w >>= fun () -> raise exn
        | Ok x -> return x)
   in
   let attempt =
     Monitor.try_with ~extract_exn:true (fun () ->
-      Async_uri.Chunked.connect ?timeout url >>= handshake)
+      Async_uri.Chunked.connect ?timeout ?interrupt url >>= handshake)
   in
   let result =
     match timeout with
@@ -520,6 +531,7 @@ let connect_or_result
   | `Result (Ok result) -> result
   | `Result (Error exn) -> raise exn
   | `Timeout ->
+    Ivar.fill_if_empty timed_out ();
     (* The TCP and the TLS connections each have [timeout] too, and the attempt may
        still succeed: nobody is there to close that connection. *)
     upon attempt (function

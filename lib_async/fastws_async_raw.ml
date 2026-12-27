@@ -36,12 +36,40 @@ let merge_headers h1 h2 =
   Headers.fold ~init:h2 ~f:(fun k v a -> Headers.add_unless_exists a k v) h1
 ;;
 
-(* The elements of a list. A sender must not leave one empty, but a receiver passes
-   over those that are (RFC 9110, section 5.6.1). *)
+(* The elements of a list, respecting quoted-strings (RFC 6455, section 9.1). A
+   sender must not leave an element empty, but a receiver passes over those that
+   are (RFC 9110, section 5.6.1). *)
 let elements ~on s =
-  String.split s ~on
-  |> List.map ~f:String.strip
-  |> List.filter ~f:(Fn.non String.is_empty)
+  let len = String.length s in
+  let acc = ref [] in
+  let add start stop =
+    let piece = String.strip (String.sub s ~pos:start ~len:(stop - start)) in
+    if not (String.is_empty piece) then acc := piece :: !acc
+  in
+  let rec go start i ~in_quotes ~escaped =
+    if i = len
+    then add start i
+    else (
+      let c = s.[i] in
+      if in_quotes
+      then
+        if escaped
+        then go start (i + 1) ~in_quotes:true ~escaped:false
+        else if Char.equal c '\\'
+        then go start (i + 1) ~in_quotes:true ~escaped:true
+        else if Char.equal c '"'
+        then go start (i + 1) ~in_quotes:false ~escaped:false
+        else go start (i + 1) ~in_quotes:true ~escaped:false
+      else if Char.equal c '"'
+      then go start (i + 1) ~in_quotes:true ~escaped:false
+      else if Char.equal c on
+      then (
+        add start i;
+        go (i + 1) (i + 1) ~in_quotes:false ~escaped:false)
+      else go start (i + 1) ~in_quotes:false ~escaped:false)
+  in
+  go 0 0 ~in_quotes:false ~escaped:false;
+  List.rev !acc
 ;;
 
 let parse_param p =
@@ -122,21 +150,23 @@ let check_response ~nonce ~offers ~protocols (r : Response.t) =
   let%bind () =
     check (has_token r.headers "connection" "upgrade") "no Connection: Upgrade"
   in
+  (* RFC 6455, sections 4.1, 11.3.3 and 11.3.4: Accept must appear once and
+     Protocol at most once. Sec-WebSocket-Extensions may span multiple header
+     lines (section 9.1). *)
   let%bind () =
-    check
-      (Option.equal
-         String.equal
-         (Headers.get r.headers "sec-websocket-accept")
-         (Some (accept_proof nonce)))
-      "wrong Sec-WebSocket-Accept"
+    match Headers.get_multi r.headers "sec-websocket-accept" with
+    | [ proof ] ->
+      check (String.equal proof (accept_proof nonce)) "wrong Sec-WebSocket-Accept"
+    | _ -> Error "expected one Sec-WebSocket-Accept"
   in
   let%bind () =
-    match Headers.get r.headers "sec-websocket-protocol" with
-    | None -> Ok ()
-    | Some protocol ->
+    match Headers.get_multi r.headers "sec-websocket-protocol" with
+    | [] -> Ok ()
+    | [ protocol ] ->
       check
         (List.mem protocols protocol ~equal:String.equal)
         "a subprotocol that was not offered"
+    | _ -> Error "more than one Sec-WebSocket-Protocol"
   in
   agreed_deflate ~offers r.headers
 ;;
@@ -243,10 +273,12 @@ let connect ?extra_headers ?extensions ?protocols ?timeout src url r w =
       | `Timeout -> Error `Timeout))
   >>| fun result ->
   if Result.is_error result
-  then (
-    (* Free resources! *)
-    don't_wait_for (Async_uri.Chunk_reader.close r);
-    don't_wait_for (Writer.close w));
+  then
+    (* Close the writer before the reader, without waiting on a stalled flush:
+       they may share the socket, and the handshake has already failed. *)
+    don't_wait_for
+      (Writer.close ~force_close:Deferred.unit w
+       >>= fun () -> Async_uri.Chunk_reader.close r);
   result
 ;;
 

@@ -519,11 +519,40 @@ let limited_offer () =
       takes_compression ~extensions value >>| check bool value expected)
 ;;
 
-(* A sender that puts its lists together from parts leaves some empty. *)
+(* A sender that puts its lists together from parts leaves some empty, or splits
+   Sec-WebSocket-Extensions across header lines (RFC 6455, section 9.1). *)
 let empty_elements () =
   Deferred.List.iter ~how:`Sequential
     [ "permessage-deflate;"; "permessage-deflate,"; ", permessage-deflate ; "; "" ]
     ~f:(fun value -> takes_compression value >>| check bool (sprintf "%S" value) true)
+  >>= fun () ->
+  raw_server (fun w answer ->
+    Writer.write w
+      (String.chop_suffix_exn answer ~suffix:"\r\n"
+       ^ "Sec-WebSocket-Extensions:\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+  >>= fun (server, _) ->
+  Fastws_async.connect_or_error payload text (url server "/")
+  >>= fun result ->
+  Result.iter result ~f:Fastws_async.close;
+  Tcp.Server.close server
+  >>| fun () -> check bool "multiple Sec-WebSocket-Extensions lines" true (Or_error.is_ok result)
+;;
+
+(* Quoted parameters with commas or semicolons do not break extension parsing. *)
+let quoted_extension_params () =
+  let headers =
+    Httpun.Headers.of_list
+      [ "Sec-WebSocket-Extensions"
+      , {|x-other; p="a,b;c", permessage-deflate; server_max_window_bits="10"|}
+      ]
+  in
+  let exts = Fastws_async.Raw.get_extensions headers in
+  check int "two extensions" 2 (List.length exts);
+  check (option (list (pair string (option string))))
+    "permessage-deflate accepted"
+    (Some [ "server_max_window_bits", Some "10" ])
+    (Fastws_async__.Permessage_deflate.accept exts);
+  Deferred.unit
 ;;
 
 (* The peer accepts the TCP connection and says nothing, not even for TLS. *)
@@ -622,6 +651,25 @@ let bad_answers () =
       , fun a ->
           String.chop_suffix_exn a ~suffix:"\r\n"
           ^ "Sec-WebSocket-Extensions: permessage-deflate; x\r\n\r\n" )
+    ; ( "the proof twice"
+      , fun a ->
+          let proof =
+            List.find_exn (String.split_lines a)
+              ~f:(String.is_prefix ~prefix:"Sec-WebSocket-Accept:")
+          in
+          String.chop_suffix_exn a ~suffix:"\r\n" ^ proof ^ "\r\n\r\n" )
+    ; ( "a wrong proof before the right one"
+      , fun a ->
+          let proof =
+            List.find_exn (String.split_lines a)
+              ~f:(String.is_prefix ~prefix:"Sec-WebSocket-Accept:")
+          in
+          String.substr_replace_first a ~pattern:proof
+            ~with_:("Sec-WebSocket-Accept: WRONG\r\n" ^ proof) )
+    ; ( "two offered protocols"
+      , fun a ->
+          String.chop_suffix_exn a ~suffix:"\r\n"
+          ^ "Sec-WebSocket-Protocol: a\r\nSec-WebSocket-Protocol: b\r\n\r\n" )
     ; ( "a subprotocol not offered"
       , fun a ->
           String.chop_suffix_exn a ~suffix:"\r\n" ^ "Sec-WebSocket-Protocol: x\r\n\r\n" )
@@ -629,8 +677,11 @@ let bad_answers () =
     ~f:(fun (what, f) ->
       raw_server (fun w answer -> Writer.write w (f answer))
       >>= fun (server, ended) ->
-      within what (connect ~timeout server)
+      within what
+        (Fastws_async.connect_or_error ~timeout ~protocols:[ "a"; "b" ] payload text
+           (url server "/"))
       >>= fun result ->
+      Result.iter result ~f:Fastws_async.close;
       check bool what true (Or_error.is_error result);
       within (what ^ ": the end of its socket") ended
       >>= fun (_ : string) -> Tcp.Server.close server)
@@ -992,6 +1043,23 @@ let over_pipes to_frame =
   conn, r, Reader.create peer_in, Writer.create peer_out
 ;;
 
+let flush_after_close () =
+  over_pipes Fn.id
+  >>= fun (conn, _, peer_in, peer_out) ->
+  let w = Fastws_async.w conn in
+  Pipe.write_without_pushback w (Fastws.Frame.String.close ());
+  Pipe.write_without_pushback w (text "too late");
+  within "the batch" (Pipe.downstream_flushed w)
+  >>= fun result ->
+  Writer.close peer_out
+  >>= fun () ->
+  within "the close" (Reader.contents peer_in)
+  >>= fun wire ->
+  check string "only the Close" "\x88\x00" wire;
+  check bool "the tail was dropped" true (Poly.equal result `Reader_closed);
+  Reader.close peer_in
+;;
+
 (* A flush of [w] that the socket did not take whole used to count as one, when what
    was left was too little to wait for before writing more. *)
 let failed_flush size () =
@@ -1022,7 +1090,8 @@ let failed_flush size () =
 
 (* A connection that has ended is no more, nor what the functions given to it knew:
    no timer waits for five seconds, or for the first ping, to forget them. *)
-let ended_is_forgotten ?hb () =
+let ended_is_forgotten ?hb ?(keep_w = false) () =
+  let held = ref [] in
   let known = Stdlib.Weak.create 10 in
   let connect_once i =
     Unix.pipe (Info.of_string "from the peer")
@@ -1037,6 +1106,7 @@ let ended_is_forgotten ?hb () =
         (Async_uri.Chunk_reader.of_reader (Reader.create from_peer))
         writer Httpun.Headers.empty payload text
     in
+    if keep_w then held := Fastws_async.w conn :: !held;
     Unix.close peer_out
     >>= fun () ->
     within "the end" (Pipe.closed (Fastws_async.w conn))
@@ -1048,7 +1118,105 @@ let ended_is_forgotten ?hb () =
   >>| fun () ->
   Gc.full_major ();
   Gc.full_major ();
+  check bool "the old handles are closed" true (List.for_all !held ~f:Pipe.is_closed);
   check int "still there" 0 (List.count (List.range 0 10) ~f:(Stdlib.Weak.check known))
+;;
+
+(* Pong does not fire after local close, and closing [w] inside [of_frame] suppresses
+   [on_close] for a Close frame in the same chunk. *)
+let post_close_callbacks_suppressed () =
+  let strings, from_peer = Pipe.create () in
+  Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+  >>= fun (writer, _) ->
+  let on_pong_calls = ref 0 in
+  let conn =
+    Fastws_async.of_initialized
+      ~on_pong:(fun _ -> incr on_pong_calls)
+      (Async_uri.Chunk_reader.of_string_pipe strings)
+      writer Httpun.Headers.empty payload text
+  in
+  Scheduler.yield ()
+  >>= fun () ->
+  Fastws_async.close conn;
+  let key = "\x01\x02\x03\x04" in
+  let mk op s =
+    Fastws.Frame.to_bytes
+      { header = Fastws.Header.create ~mask:key ~length:(String.length s) op; payload = s }
+    |> Bytes.to_string
+  in
+  Pipe.write_without_pushback from_peer (mk Pong "");
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>= fun () ->
+  check int "no on_pong after close" 0 !on_pong_calls;
+  Pipe.close from_peer;
+  (* Closing [w] inside [of_frame] when [Text; Close] arrive in the same chunk. *)
+  let strings2, from_peer2 = Pipe.create () in
+  Writer.of_pipe (Info.of_string "sink2") (snd (Pipe.create ()))
+  >>= fun (writer2, _) ->
+  let on_close_calls = ref 0 in
+  let conn_ref = ref None in
+  let of_frame fr =
+    Option.iter !conn_ref ~f:(fun c -> Pipe.close (Fastws_async.w c));
+    payload fr
+  in
+  let conn2 =
+    Fastws_async.of_initialized
+      ~on_close:(fun _ -> incr on_close_calls)
+      (Async_uri.Chunk_reader.of_string_pipe strings2)
+      writer2 Httpun.Headers.empty of_frame text
+  in
+  conn_ref := Some conn2;
+  Scheduler.yield ()
+  >>= fun () ->
+  Pipe.write_without_pushback from_peer2 (mk Text "hi" ^ mk Close "");
+  Clock_ns.after (Time_ns.Span.of_int_ms 50)
+  >>| fun () ->
+  check int "no on_close when of_frame closed w" 0 !on_close_calls;
+  Pipe.close from_peer2
+;;
+
+(* Invalid header names and unoffered subprotocols are refused with 500. *)
+let bad_server_upgrade_choices () =
+  Fastws_async.Server.serve
+    ~extra_headers:[ "Bad Name", "1" ]
+    Tcp.Where_to_listen.of_port_chosen_by_os payload text
+    (fun _ _ _ -> Deferred.unit)
+  >>= fun server1 ->
+  status server1 (upgrade ())
+  >>= fun line1 ->
+  check string "invalid header name" "HTTP/1.1 500 Internal Server Error" line1;
+  Tcp.Server.close server1
+  >>= fun () ->
+  Fastws_async.Server.serve
+    ~protocol:(fun _ -> Some "unoffered")
+    Tcp.Where_to_listen.of_port_chosen_by_os payload text
+    (fun _ _ _ -> Deferred.unit)
+  >>= fun server2 ->
+  status server2 (upgrade ~extra:"Sec-WebSocket-Protocol: chat\r\n" ())
+  >>= fun line2 ->
+  check string "unoffered subprotocol" "HTTP/1.1 500 Internal Server Error" line2;
+  Tcp.Server.close server2
+;;
+
+let invalid_connection_args () =
+  let strings, _ = Pipe.create () in
+  Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+  >>| fun (writer, _) ->
+  let mk ?hb ?max_idle ?max_message_size () =
+    ignore
+      (Fastws_async.of_initialized ?hb ?max_idle ?max_message_size
+         (Async_uri.Chunk_reader.of_string_pipe strings)
+         writer Httpun.Headers.empty payload text)
+  in
+  check_raises "negative max_message_size"
+    (Invalid_argument "Fastws_async: max_message_size must be non-negative")
+    (fun () -> mk ~max_message_size:(-1) ());
+  check_raises "zero hb"
+    (Invalid_argument "Fastws_async: hb must be positive")
+    (fun () -> mk ~hb:Time_ns.Span.zero ());
+  check_raises "zero max_idle"
+    (Invalid_argument "Fastws_async: max_idle must be positive")
+    (fun () -> mk ~max_idle:Time_ns.Span.zero ())
 ;;
 
 (* The end of the writer does not end such a reader. A peer that keeps its side
@@ -1165,11 +1333,17 @@ let () =
            ; test_case "an invalid Close before ours is out" `Quick
                close_crosses_an_invalid_one
            ; test_case "a late failure while sending" `Quick late_failure_of_to_frame
+           ; test_case "a flush across a Close" `Quick flush_after_close
            ; test_case "a small flush that fails" `Quick (failed_flush 60_000)
            ; test_case "a large flush that fails" `Quick (failed_flush 300_000)
            ; test_case "what has ended is forgotten" `Quick (ended_is_forgotten ?hb:None)
+           ; test_case "keeping the closed w" `Quick (ended_is_forgotten ~keep_w:true)
            ; test_case "even before its first ping" `Quick
                (ended_is_forgotten ~hb:(Time_ns.Span.of_int_sec 3))
+           ; test_case "post-close callbacks suppressed" `Quick
+               post_close_callbacks_suppressed
+           ; test_case "bad server upgrade choices" `Quick bad_server_upgrade_choices
+           ; test_case "invalid connection args" `Quick invalid_connection_args
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer
@@ -1177,6 +1351,7 @@ let () =
            ; test_case "the caller comes first" `Quick caller_comes_first
            ; test_case "compression offered with a limit" `Quick limited_offer
            ; test_case "empty elements in a list" `Quick empty_elements
+           ; test_case "quoted extension params" `Quick quoted_extension_params
            ; test_case "the Host header" `Quick host_header
            ; test_case "a timeout at any step" `Quick timeout_of_any_step
            ; test_case "closing w flushes" `Quick
