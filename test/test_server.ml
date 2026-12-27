@@ -1465,6 +1465,148 @@ let slow_authorization () =
   Tcp.Server.close server
 ;;
 
+let direct_echo_round_trip ~deflate () =
+  let server_closed = Ivar.create () in
+  Fastws_async.Direct.Server.serve
+    ~deflate
+    ~on_close:(fun c -> Ivar.fill_if_empty server_closed c)
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    (fun _ _ conn ->
+      Fastws_async.Direct.run conn ~on_message:(fun kind buf ~pos ~len ->
+        Fastws_async.Direct.send_bigstring conn kind buf ~pos ~len))
+  >>= fun server ->
+  let pong_seen = Ivar.create () in
+  let extensions = if deflate then None else Some [] in
+  Fastws_async.Direct.connect_or_error
+    ?extensions
+    ~on_pong:(fun _ -> Ivar.fill_if_empty pong_seen ())
+    (url server "/direct")
+  >>| ok_exn
+  >>= fun conn ->
+  check bool "transport kept" true (Option.is_some (Fastws_async.Direct.transport conn));
+  let expected =
+    [ Fastws_async.Direct.Text, ""
+    ; Text, "hello \xe2\x82\xac"
+    ; Binary, String.init 16_384 ~f:(fun i -> Char.of_int_exn (i % 256))
+    ; Text, String.make 100_000 'z'
+    ]
+  in
+  let got = Queue.create () in
+  let all_received = Ivar.create () in
+  let running =
+    Fastws_async.Direct.run conn ~on_message:(fun kind buf ~pos ~len ->
+      Queue.enqueue got (kind, Bigstring.To_string.sub buf ~pos ~len);
+      if Queue.length got = List.length expected then Ivar.fill_if_empty all_received ())
+  in
+  Fastws_async.Direct.send_ping conn ~payload:"hi" ();
+  Fastws_async.Direct.send conn Text "";
+  Fastws_async.Direct.send_sub conn Text ("xxhello \xe2\x82\xacyy") ~pos:2 ~len:9;
+  let bin = snd (List.nth_exn expected 2) in
+  Fastws_async.Direct.send_bytes conn Binary (Bytes.of_string bin) ~pos:0 ~len:(String.length bin);
+  let big = Bigstring.of_string (snd (List.nth_exn expected 3)) in
+  Fastws_async.Direct.send_bigstring conn Text big ~pos:0 ~len:(Bigstring.length big);
+  within "pong" (Ivar.read pong_seen)
+  >>= fun () ->
+  within "all echoed" (Ivar.read all_received)
+  >>= fun () ->
+  let got_list = Queue.to_list got in
+  check int "count" (List.length expected) (List.length got_list);
+  List.iter2_exn expected got_list ~f:(fun (ek, es) (gk, gs) ->
+    check bool "kind" true (Poly.equal ek gk);
+    check string "payload" es gs);
+  Fastws_async.Direct.send_close conn ~status:NormalClosure ~reason:"bye" ();
+  within "closed" running
+  >>= fun () ->
+  within "server saw close" (Ivar.read server_closed)
+  >>= fun cf ->
+  check (option int) "close code" (Some 1000) cf.code;
+  check string "close reason" "bye" cf.reason;
+  Tcp.Server.close server
+;;
+
+let direct_violations_and_errors () =
+  let client_closed = Ivar.create () in
+  let monitor = Monitor.create () in
+  let got_exn = Monitor.detach_and_get_next_error monitor in
+  Fastws_async.Direct.Server.serve
+    ~max_message_size:64
+    ~monitor
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    (fun _ _ conn ->
+      Fastws_async.Direct.run conn ~on_message:(fun _kind buf ~pos ~len ->
+        let s = Bigstring.To_string.sub buf ~pos ~len in
+        if String.equal s "boom" then failwith "direct boom"
+        else Fastws_async.Direct.send_bigstring conn Text buf ~pos ~len))
+  >>= fun server ->
+  (* 1. Oversize message triggers 1009 *)
+  Fastws_async.Direct.connect_or_error
+    ~extensions:[]
+    ~on_close:(fun c -> Ivar.fill_if_empty client_closed c)
+    (url server "/")
+  >>| ok_exn
+  >>= fun c1 ->
+  let r1 = Fastws_async.Direct.run c1 ~on_message:(fun _ _ ~pos:_ ~len:_ -> ()) in
+  Fastws_async.Direct.send c1 Text (String.make 100 'a');
+  within "c1 closed" r1
+  >>= fun () ->
+  within "1009" (Ivar.read client_closed)
+  >>= fun cf ->
+  check (option int) "1009 status" (Some 1009) cf.code;
+  (* 2. Exception inside on_message sends 1003 and notifies monitor *)
+  let client_closed2 = Ivar.create () in
+  Fastws_async.Direct.connect_or_error
+    ~extensions:[]
+    ~on_close:(fun c -> Ivar.fill_if_empty client_closed2 c)
+    (url server "/")
+  >>| ok_exn
+  >>= fun c2 ->
+  let r2 = Fastws_async.Direct.run c2 ~on_message:(fun _ _ ~pos:_ ~len:_ -> ()) in
+  Fastws_async.Direct.send c2 Text "boom";
+  within "c2 closed" r2
+  >>= fun () ->
+  within "1003" (Ivar.read client_closed2)
+  >>= fun cf2 ->
+  check (option int) "1003 status" (Some 1003) cf2.code;
+  within "monitor exn" got_exn
+  >>= fun _ ->
+  Tcp.Server.close server
+;;
+
+let direct_ended_is_forgotten () =
+  let known = Stdlib.Weak.create 10 in
+  let one i =
+    let strings, from_peer = Pipe.create () in
+    Writer.of_pipe (Info.of_string "sink") (snd (Pipe.create ()))
+    >>= fun (writer, _) ->
+    let mark = Bytes.create 1_000 in
+    Stdlib.Weak.set known i (Some mark);
+    let conn =
+      Fastws_async.Direct.of_initialized
+        ~hb:(Time_ns.Span.of_int_sec 3)
+        ~max_idle:(Time_ns.Span.of_int_sec 3)
+        ~on_pong:(fun _ -> Bytes.set mark 0 'x')
+        (Async_uri.Chunk_reader.of_string_pipe strings)
+        writer
+        [ "Sec-WebSocket-Extensions", "permessage-deflate" ]
+    in
+    let run_d =
+      Fastws_async.Direct.run conn ~on_message:(fun _ _ ~pos:_ ~len:_ ->
+        Bytes.set mark 1 'y')
+    in
+    Pipe.close from_peer;
+    within "direct ended" run_d
+    >>= fun () ->
+    within "writer closed" (Writer.close_finished writer)
+  in
+  Deferred.List.iter ~how:`Sequential (List.range 0 10) ~f:one
+  >>= fun () ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 100)
+  >>| fun () ->
+  Gc.full_major ();
+  Gc.full_major ();
+  check int "still there" 0 (List.count (List.range 0 10) ~f:(Stdlib.Weak.check known))
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run "fastws_server"
@@ -1509,6 +1651,12 @@ let () =
            ; test_case "bad server upgrade choices" `Quick bad_server_upgrade_choices
            ; test_case "invalid connection args" `Quick invalid_connection_args
            ; test_case "invalid options come first" `Quick invalid_options_come_first
+           ] )
+       ; ( "direct"
+         , [ test_case "echo round trip (plain)" `Quick (direct_echo_round_trip ~deflate:false)
+           ; test_case "echo round trip (deflate)" `Quick (direct_echo_round_trip ~deflate:true)
+           ; test_case "violations and handler errors" `Quick direct_violations_and_errors
+           ; test_case "ended direct connection is forgotten" `Quick direct_ended_is_forgotten
            ] )
        ; ( "client"
          , [ test_case "answer in two pieces" `Quick split_answer

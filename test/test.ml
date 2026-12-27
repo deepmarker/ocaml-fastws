@@ -228,17 +228,102 @@ let every_slice () =
 
 let feeding_allocates_nothing () =
   let b = Bytes.of_string (String.make 100 'a' ^ "\xe2\x82\xac" ^ String.make 10 'a') in
+  let bs = Bigstringaf.of_string ~off:0 ~len:(Bytes.length b) (Bytes.to_string b) in
   let before = Gc.minor_words () in
   for _ = 1 to 10_000 do
     ignore (Sys.opaque_identity (Utf8.feed Utf8.start b ~pos:0 ~len:(Bytes.length b)))
   done;
-  check bool "less than a word a call" true (Gc.minor_words () -. before < 10_000.)
+  check bool "less than a word a call (bytes)" true (Gc.minor_words () -. before < 10_000.);
+  let before_bs = Gc.minor_words () in
+  for _ = 1 to 10_000 do
+    ignore (Sys.opaque_identity (Utf8.feed_bigstring Utf8.start bs ~pos:0 ~len:(Bigstringaf.length bs)))
+  done;
+  check bool "less than a word a call (bigstring)" true (Gc.minor_words () -. before_bs < 10_000.)
+;;
+
+let bigstring_agrees_with_bytes () =
+  for pos = 0 to 8 do
+    for len = 0 to 80 do
+      let slice = Bytes.make (pos + len + 40) '\xff' in
+      Bytes.fill slice pos len 'a';
+      let bs = Bigstringaf.of_string ~off:0 ~len:(Bytes.length slice) (Bytes.to_string slice) in
+      if not (Utf8.is_valid_bigstring bs ~pos ~len) then failf "valid %d at %d" len pos;
+      for bad = pos to pos + len - 1 do
+        Bigstringaf.set bs bad '\x80';
+        if Utf8.is_valid_bigstring bs ~pos ~len then failf "invalid %d of %d at %d" bad len pos;
+        Bigstringaf.set bs bad 'a'
+      done
+    done
+  done;
+  let mixed = "hello \xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 world" in
+  let bs = Bigstringaf.of_string ~off:0 ~len:(String.length mixed) mixed in
+  check bool "valid mixed" true (Utf8.is_valid_bigstring bs ~pos:0 ~len:(String.length mixed));
+  for cut = 0 to String.length mixed do
+    let s1 = Utf8.feed_bigstring Utf8.start bs ~pos:0 ~len:cut in
+    let s2 = Utf8.feed_bigstring s1 bs ~pos:cut ~len:(String.length mixed - cut) in
+    check bool (Printf.sprintf "mixed cut %d" cut) true (Utf8.is_complete s2)
+  done
+;;
+
+let mask_no_alloc_and_blits () =
+  let key_str = "\x12\x34\x56\x78" in
+  let key_bytes = Bytes.of_string ("XX" ^ key_str ^ "YY") in
+  let key_bs = Bigstringaf.of_string ~off:0 ~len:8 ("XX" ^ key_str ^ "YY") in
+  let b = Bytes.make 256 'a' in
+  let before = Gc.minor_words () in
+  for _ = 1 to 10_000 do
+    Mask.apply key_str ~offset:0 b ~pos:0 ~len:256
+  done;
+  check bool "Mask.apply allocates nothing" true (Gc.minor_words () -. before < 10_000.);
+  for offset = 0 to 3 do
+    for len = 0 to 80 do
+      let plain_str = String.init len (fun i -> Char.chr ((i * 7 + 3) mod 128)) in
+      let expected =
+        String.init len (fun i ->
+          Char.chr (Char.code plain_str.[i] lxor Char.code key_str.[(i + offset) land 3]))
+      in
+      let src_str = "ZZ" ^ plain_str ^ "WW" in
+      let src_bytes = Bytes.of_string src_str in
+      let src_bs = Bigstringaf.of_string ~off:0 ~len:(String.length src_str) src_str in
+      let dst_bytes = Bytes.make (len + 4) '\xee' in
+      Mask.blit_string_to_bytes ~key:key_str ~key_pos:0 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bytes ~dst_pos:2 ~len;
+      check string "blit_string_to_bytes" expected (Bytes.sub_string dst_bytes 2 len);
+      Mask.blit_string_to_bytes_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bytes ~dst_pos:2 ~len;
+      check string "blit_string_to_bytes_from_bytes_key" expected (Bytes.sub_string dst_bytes 2 len);
+      let dst_bs = Bigstringaf.create (len + 4) in
+      Mask.blit_string_to_bigstring_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bs ~dst_pos:2 ~len;
+      check string "blit_string_to_bigstring_from_bytes_key" expected (Bigstringaf.substring dst_bs ~off:2 ~len);
+      Mask.blit_bytes_to_bigstring_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_bytes ~src_pos:2 ~dst:dst_bs ~dst_pos:2 ~len;
+      check string "blit_bytes_to_bigstring_from_bytes_key" expected (Bigstringaf.substring dst_bs ~off:2 ~len);
+      Mask.blit_bigstring_to_bigstring_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_bs ~src_pos:2 ~dst:dst_bs ~dst_pos:2 ~len;
+      check string "blit_bigstring_to_bigstring_from_bytes_key" expected (Bigstringaf.substring dst_bs ~off:2 ~len);
+      (* Unmask back from dst_bs and verify ASCII check *)
+      let unmasked_b = Bytes.create len in
+      let ascii1 = Mask.blit_bigstring_to_bytes_check_ascii ~key:key_bs ~key_pos:2 ~offset ~src:dst_bs ~src_pos:2 ~dst:unmasked_b ~dst_pos:0 ~len in
+      check string "unmask to bytes" plain_str (Bytes.to_string unmasked_b);
+      check bool "all ascii (bytes)" true ascii1;
+      let unmasked_bs = Bigstringaf.create len in
+      let ascii2 = Mask.blit_bigstring_to_bigstring_check_ascii ~key:key_bs ~key_pos:2 ~offset ~src:dst_bs ~src_pos:2 ~dst:unmasked_bs ~dst_pos:0 ~len in
+      check string "unmask to bs" plain_str (Bigstringaf.substring unmasked_bs ~off:0 ~len);
+      check bool "all ascii (bs)" true ascii2;
+      if len > 0
+      then (
+        let hi_pos = len / 2 in
+        let b_masked = Bigstringaf.get dst_bs (2 + hi_pos) in
+        Bigstringaf.set dst_bs (2 + hi_pos) (Char.chr (Char.code b_masked lxor 0x80));
+        let a1 = Mask.blit_bigstring_to_bytes_check_ascii ~key:key_bs ~key_pos:2 ~offset ~src:dst_bs ~src_pos:2 ~dst:unmasked_b ~dst_pos:0 ~len in
+        let a2 = Mask.blit_bigstring_to_bigstring_check_ascii ~key:key_bs ~key_pos:2 ~offset ~src:dst_bs ~src_pos:2 ~dst:unmasked_bs ~dst_pos:0 ~len in
+        check bool "non-ascii detected (bytes)" false a1;
+        check bool "non-ascii detected (bs)" false a2)
+    done
+  done
 ;;
 
 let utf8 =
   [ test_case "every character, cut anywhere" `Quick every_character
   ; test_case "every next byte" `Quick every_next_byte
   ; test_case "every slice" `Quick every_slice
+  ; test_case "bigstring agrees with bytes" `Quick bigstring_agrees_with_bytes
   ; test_case "no allocation" `Quick feeding_allocates_nothing
   ]
 ;;
@@ -251,6 +336,9 @@ let () =
     ; "roundtrip_masked_multi", roundtrip_masked_multi
     ; "UTF-8", utf8
     ; "close frames", close_frames
-    ; "masking", [ test_case "keys" `Quick masking_keys_are_new ]
+    ; ( "masking"
+      , [ test_case "keys" `Quick masking_keys_are_new
+        ; test_case "no alloc and single-pass blits" `Quick mask_no_alloc_and_blits
+        ] )
     ]
 ;;

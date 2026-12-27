@@ -14,6 +14,7 @@ depends: [
   "sexplib"
   "ppx_sexp_conv"
   "faraday"
+  "bigstringaf"
   "alcotest" {with-test}
   "odoc" {with-doc}
 ]

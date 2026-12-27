@@ -49,5 +49,19 @@ val feed
   -> f:(Frame.t -> unit)
   -> (progress, violation) Result.t
 
-(** Drop any partial message or frame held by [t]. *)
+(** Zero-copy decoding: delivers completed data messages to [on_message] as a
+    borrowed [Bigstring.t] slice valid only during the call (pointing straight
+    into [buf] for unmasked, uncompressed single-frame messages, or into an
+    off-heap reusable buffer otherwise), and control frames to [on_control]. *)
+val feed_direct
+  :  ?stop:(unit -> bool)
+  -> t
+  -> Bigstring.t
+  -> pos:int
+  -> len:int
+  -> on_message:(Opcode.t -> Bigstring.t -> pos:int -> len:int -> unit)
+  -> on_control:(Frame.t -> unit)
+  -> (progress, violation) Result.t
+
+(** Drop any partial message, partial frame, or scratch buffer held by [t]. *)
 val clear : t -> unit

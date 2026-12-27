@@ -15,8 +15,11 @@ let to_bytes { header; payload } =
   let start = Header.size header in
   let b = Bytes.create (start + len) in
   Header.blit header b ~pos:0;
-  Bytes.blit_string payload 0 b start len;
-  Option.iter (fun key -> Mask.apply key ~offset:0 b ~pos:start ~len) header.mask;
+  (match header.mask with
+   | None -> Bytes.blit_string payload 0 b start len
+   | Some key ->
+     Mask.blit_string_to_bytes
+       ~key ~key_pos:0 ~offset:0 ~src:payload ~src_pos:0 ~dst:b ~dst_pos:start ~len);
   b
 ;;
 

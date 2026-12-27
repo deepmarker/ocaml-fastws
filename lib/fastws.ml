@@ -22,16 +22,23 @@ module Crypto = struct
   (* The most one call gives. *)
   let max_getentropy = 256
 
+  let fill buf ~pos ~len =
+    if pos < 0 || len < 0 || len > Bytes.length buf - pos
+    then invalid_arg "Crypto.fill";
+    let stop = pos + len in
+    let rec go at =
+      if at < stop
+      then (
+        let n = min max_getentropy (stop - at) in
+        getentropy buf at n;
+        go (at + n))
+    in
+    go pos
+  ;;
+
   let generate len =
     let buf = Bytes.create len in
-    let rec fill pos =
-      if pos < len
-      then (
-        let n = min max_getentropy (len - pos) in
-        getentropy buf pos n;
-        fill (pos + n))
-    in
-    fill 0;
+    fill buf ~pos:0 ~len;
     Bytes.unsafe_to_string buf
   ;;
 end

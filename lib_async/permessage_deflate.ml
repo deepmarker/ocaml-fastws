@@ -1,20 +1,146 @@
 open Core
+open Fastws
 
 let src = Logs.Src.create "permessage.deflate"
 
 module Lo = (val Logs.src_log src : Logs.LOG)
 
-external inflate_reset : Zlib.stream -> unit = "fastws_inflate_reset"
-external deflate_reset : Zlib.stream -> unit = "fastws_deflate_reset"
-external inflate_continue : Zlib.stream -> unit = "fastws_inflate_continue"
-external is_between_blocks : Zlib.stream -> bool = "fastws_inflate_is_between_blocks"
+type zstream
 
-external deflate_set_window
-  :  Zlib.stream
+external zlib_inflate_init : unit -> zstream = "fastws_zlib_inflate_init"
+external zlib_deflate_init : int -> int -> zstream = "fastws_zlib_deflate_init"
+external zlib_close : zstream -> unit = "fastws_zlib_close" [@@noalloc]
+external zlib_inflate_reset : zstream -> unit = "fastws_zlib_inflate_reset"
+
+external zlib_is_between_blocks
+  :  zstream
+  -> bool
+  = "fastws_zlib_is_between_blocks"
+[@@noalloc]
+
+external zlib_inflate_str_to_bytes
+  :  zstream
+  -> string
   -> int
   -> int
-  -> unit
-  = "fastws_deflate_set_window"
+  -> Bytes.t
+  -> int
+  -> int
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_str_to_bytes_bc" "fastws_zlib_inflate_str_to_bytes"
+[@@noalloc]
+
+external zlib_inflate_oneshot_str_to_bytes
+  :  zstream
+  -> string
+  -> int
+  -> int
+  -> Bytes.t
+  -> int
+  -> int
+  -> bool
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_oneshot_str_to_bytes_bc"
+    "fastws_zlib_inflate_oneshot_str_to_bytes"
+[@@noalloc]
+
+external zlib_inflate_bs_to_bytes
+  :  zstream
+  -> Bigstring.t
+  -> int
+  -> int
+  -> Bytes.t
+  -> int
+  -> int
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_bs_to_bytes_bc" "fastws_zlib_inflate_bs_to_bytes"
+[@@noalloc]
+
+external zlib_inflate_oneshot_bs_to_bytes
+  :  zstream
+  -> Bigstring.t
+  -> int
+  -> int
+  -> Bytes.t
+  -> int
+  -> int
+  -> bool
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_oneshot_bs_to_bytes_bc"
+    "fastws_zlib_inflate_oneshot_bs_to_bytes"
+[@@noalloc]
+
+external zlib_inflate_str_to_bs
+  :  zstream
+  -> string
+  -> int
+  -> int
+  -> Bigstring.t
+  -> int
+  -> int
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_str_to_bs_bc" "fastws_zlib_inflate_str_to_bs"
+[@@noalloc]
+
+external zlib_inflate_bs_to_bs
+  :  zstream
+  -> Bigstring.t
+  -> int
+  -> int
+  -> Bigstring.t
+  -> int
+  -> int
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_bs_to_bs_bc" "fastws_zlib_inflate_bs_to_bs"
+[@@noalloc]
+
+external zlib_inflate_oneshot_bs_to_bs
+  :  zstream
+  -> Bigstring.t
+  -> int
+  -> int
+  -> Bigstring.t
+  -> int
+  -> int
+  -> bool
+  -> int array
+  -> int
+  = "fastws_zlib_inflate_oneshot_bs_to_bs_bc" "fastws_zlib_inflate_oneshot_bs_to_bs"
+[@@noalloc]
+
+external zlib_deflate_str_to_bytes
+  :  zstream
+  -> string
+  -> int
+  -> int
+  -> Bytes.t
+  -> int
+  -> int
+  -> bool
+  -> int array
+  -> int
+  = "fastws_zlib_deflate_str_to_bytes_bc" "fastws_zlib_deflate_str_to_bytes"
+[@@noalloc]
+
+external zlib_deflate_bs_to_bytes
+  :  zstream
+  -> Bigstring.t
+  -> int
+  -> int
+  -> Bytes.t
+  -> int
+  -> int
+  -> bool
+  -> int array
+  -> int
+  = "fastws_zlib_deflate_bs_to_bytes_bc" "fastws_zlib_deflate_bs_to_bytes"
+[@@noalloc]
 
 type params = (string * string option) list
 
@@ -49,10 +175,6 @@ module Agreement = struct
     |> List.find ~f:(fun bits -> String.equal (Int.to_string bits) digits)
   ;;
 
-  (* A parameter given twice, unknown, or with a value it cannot have makes the
-     whole offer, or answer, invalid (RFC 7692, section 7.1). Only an offer may
-     name [client_max_window_bits] without a value: the client can limit its
-     window, to whatever the server picks. *)
   let add ~is_offer t (name, value) =
     match String.lowercase name, value, t with
     | "server_no_context_takeover", None, { server_no_context_takeover = false; _ } ->
@@ -78,9 +200,6 @@ end
 (* zlib has no raw deflate with a window of 256 bytes. *)
 let min_deflate_window_bits = 9
 
-(* The answer repeats what the offer asks of the server. What the offer lets the
-   server ask of the client (a smaller window, no context) would only save
-   memory here, so it is not asked. *)
 let answer { Agreement.server_no_context_takeover; server_max_window_bits; _ } =
   let no_context_takeover =
     if server_no_context_takeover then [ "server_no_context_takeover", None ] else []
@@ -105,37 +224,43 @@ let accept_offer (name, params) =
 
 let accept offers = List.find_map offers ~f:accept_offer
 
-(* The streams are made when first used: compressing takes 256 KiB of zlib's
-   memory, and most connections here never send a compressed message. *)
+let empty_bytes = Bytes.create 0
+let empty_bigstring = Bigstring.create 0
+
+(* The streams are made when first used: compressing takes up to ~256 KiB of
+   zlib's memory, and most connections here never send a compressed message. *)
 type t =
-  { inflate : Zlib.stream Lazy.t
-  ; deflate : Zlib.stream Lazy.t
+  { inflate : zstream Lazy.t
+  ; deflate : zstream Lazy.t
   ; reset_inflate : bool
   ; reset_deflate : bool
+  ; counts : int array
   ; mutable output : Bytes.t
   ; mutable filled : int
+  ; mutable output_bs : Bigstring.t
+  ; mutable filled_bs : int
+  ; mutable def_output : Bytes.t
+  ; mutable def_filled : int
   }
 
 let compression_level = 6
-
-let deflate_stream window_bits =
-  let stream = Zlib.deflate_init compression_level false in
-  if window_bits < Agreement.max_window_bits
-  then deflate_set_window stream compression_level window_bits;
-  stream
-;;
 
 let create ~reset_inflate ~reset_deflate ~window_bits =
   if window_bits < min_deflate_window_bits
   then Error (sprintf "no support for a window of %d bits" window_bits)
   else
     Ok
-      { inflate = lazy (Zlib.inflate_init false)
-      ; deflate = lazy (deflate_stream window_bits)
+      { inflate = lazy (zlib_inflate_init ())
+      ; deflate = lazy (zlib_deflate_init compression_level window_bits)
       ; reset_inflate
       ; reset_deflate
-      ; output = Bytes.create 0
+      ; counts = [| 0; 0 |]
+      ; output = empty_bytes
       ; filled = 0
+      ; output_bs = empty_bigstring
+      ; filled_bs = 0
+      ; def_output = empty_bytes
+      ; def_filled = 0
       }
 ;;
 
@@ -183,9 +308,6 @@ let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
   && (answer.server_no_context_takeover || not offer.server_no_context_takeover)
 ;;
 
-(* The value of an offered [client_max_window_bits] is a promise: the client
-   uses no larger window, even if the answer allows one, or says nothing (section
-   7.1.2.2). *)
 let of_answer ~offers params =
   let open Result.Let_syntax in
   let%bind answer = Agreement.of_params ~is_offer:false params in
@@ -204,158 +326,489 @@ let of_answer ~offers params =
     of_agreement `Client { answer with client_max_window_bits }
 ;;
 
-let end_stream stream end_ =
-  if Lazy.is_val stream
-  then (
-    try end_ (force stream) with
-    | Zlib.Error (what, msg) -> Lo.debug (fun m -> m "%s on close: %s" what msg))
-;;
+let end_stream stream = if Lazy.is_val stream then zlib_close (force stream)
 
 let close t =
-  end_stream t.inflate Zlib.inflate_end;
-  end_stream t.deflate Zlib.deflate_end;
-  t.output <- Bytes.create 0;
-  t.filled <- 0
+  end_stream t.inflate;
+  end_stream t.deflate;
+  t.output <- empty_bytes;
+  t.filled <- 0;
+  t.output_bs <- empty_bigstring;
+  t.filled_bs <- 0;
+  t.def_output <- empty_bytes;
+  t.def_filled <- 0
 ;;
 
-(* One output buffer serves every message of the connection. It starts small,
-   and does not stay large because one message was. *)
+(* Reusable output buffers start small and shrink back when a single large
+   message grew them past [max_kept_output]. *)
 let initial_output = 16 * 1024
 let max_kept_output = 1024 * 1024
 
-(* The buffer never needs to be larger than [most]. *)
-let make_room t ~most =
+let[@inline] grow_size ~current ~most =
+  let doubled =
+    if current > Sys.max_string_length / 2
+    then Sys.max_string_length
+    else 2 * current
+  in
+  Int.max initial_output doubled |> Int.min most
+;;
+
+let make_room_bytes t ~most =
   if t.filled = Bytes.length t.output
   then (
-    let doubled =
-      if t.filled > Sys.max_string_length / 2
-      then Sys.max_string_length
-      else 2 * t.filled
-    in
-    let larger = Bytes.create (Int.max initial_output doubled |> Int.min most) in
-    Bytes.blit ~src:t.output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.filled;
+    let larger = Bytes.create (grow_size ~current:t.filled ~most) in
+    if t.filled > 0
+    then Bytes.blit ~src:t.output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.filled;
     t.output <- larger)
 ;;
 
 let clear_output t =
   t.filled <- 0;
-  if Bytes.length t.output > max_kept_output then t.output <- Bytes.create 0
+  if Bytes.length t.output > max_kept_output then t.output <- empty_bytes
 ;;
 
-let take_output t ~len =
-  let message = Bytes.To_string.sub t.output ~pos:0 ~len in
-  clear_output t;
-  message
+let make_room_bs t ~most =
+  if t.filled_bs = Bigstring.length t.output_bs
+  then (
+    let larger = Bigstring.create (grow_size ~current:t.filled_bs ~most) in
+    if t.filled_bs > 0
+    then
+      Bigstring.blit
+        ~src:t.output_bs
+        ~src_pos:0
+        ~dst:larger
+        ~dst_pos:0
+        ~len:t.filled_bs;
+    t.output_bs <- larger)
 ;;
 
-(* A sync flush ends on these four bytes, which are not sent. *)
+let clear_output_bs t =
+  t.filled_bs <- 0;
+  if Bigstring.length t.output_bs > max_kept_output then t.output_bs <- empty_bigstring
+;;
+
+let make_room_def t =
+  if t.def_filled = Bytes.length t.def_output
+  then (
+    let larger = Bytes.create (grow_size ~current:t.def_filled ~most:Sys.max_string_length) in
+    if t.def_filled > 0
+    then Bytes.blit ~src:t.def_output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.def_filled;
+    t.def_output <- larger)
+;;
+
+let clear_def_output t =
+  t.def_filled <- 0;
+  if Bytes.length t.def_output > max_kept_output then t.def_output <- empty_bytes
+;;
+
 let flush_marker = "\x00\x00\xff\xff"
-
-exception Over_max_size
-
-(* Whether a final block ended with [input]. *)
-let inflate_all t ~max_size input =
-  let stream = force t.inflate in
-  let len = String.length input in
-  (* One byte over the limit is enough to know, unless there is no limit. *)
-  let most = Int.max max_size (max_size + 1) in
-  let rec go pos =
-    make_room t ~most;
-    let room = Bytes.length t.output - t.filled in
-    let ended, used, produced =
-      Zlib.inflate_string
-        stream
-        input
-        pos
-        (len - pos)
-        t.output
-        t.filled
-        room
-        Zlib.Z_SYNC_FLUSH
-    in
-    t.filled <- t.filled + produced;
-    if t.filled > max_size then raise Over_max_size;
-    if ended then inflate_continue stream;
-    let pos = pos + used in
-    if pos < len || (produced = room && not ended)
-    then (
-      if used = 0 && produced = 0 && not ended then failwith "decompression stalled";
-      go pos)
-    else ended
-  in
-  go 0
-;;
 
 type error =
   | Too_big
   | Corrupt of string
+  | Invalid_utf8
 
-(* The blocks of a message must be whole. What is left of one would be taken for
-   the start of the next message. *)
-let inflate_message t ~max_size compressed =
-  let is_whole =
-    inflate_all t ~max_size compressed
-    || inflate_all t ~max_size flush_marker
-    || is_between_blocks (force t.inflate)
-  in
-  if not is_whole then failwith "a block is cut short";
-  if t.reset_inflate then inflate_reset (force t.inflate)
-;;
+exception Over_max_size
+exception Bad_utf8
 
-let decompress t ~max_size = function
-  (* An empty message is one byte (RFC 7692, section 7.2.3.6), but a peer whose
-     zlib has nothing new to flush may send none. zlib is not told: the marker
-     alone is not a whole block. *)
-  | "" -> Ok ""
-  | compressed ->
-    t.filled <- 0;
-    (match inflate_message t ~max_size compressed with
-     | () -> Ok (take_output t ~len:t.filled)
-     | exception Over_max_size ->
-       clear_output t;
-       Error Too_big
-     | exception (Zlib.Error (_, msg) | Failure msg) ->
-       clear_output t;
-       Error (Corrupt msg))
-;;
-
-let deflate_all t input =
-  let stream = force t.deflate in
-  let len = String.length input in
-  let rec go pos =
-    make_room t ~most:Sys.max_string_length;
-    let room = Bytes.length t.output - t.filled in
-    let _, used, produced =
-      Zlib.deflate_string
-        stream
-        input
-        pos
-        (len - pos)
-        t.output
-        t.filled
-        room
-        Zlib.Z_SYNC_FLUSH
+(* Continue inflating from [pos..stop] into [t.output : Bytes.t], checking
+   [max_size] and (optionally) UTF-8 incrementally after every chunk. *)
+let inflate_rest_bytes t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop =
+  let counts = t.counts in
+  let rec go pos utf8 =
+    make_room_bytes t ~most;
+    let room = Int.min (Bytes.length t.output - t.filled) (most - t.filled) in
+    let old_filled = t.filled in
+    let rc = step stream src pos (stop - pos) t.output old_filled room counts in
+    if rc < 0 then failwith "invalid compressed data";
+    let used = counts.(0) in
+    let produced = counts.(1) in
+    t.filled <- old_filled + produced;
+    if t.filled > max_size then raise Over_max_size;
+    let utf8 =
+      if check_utf8 && produced > 0
+      then (
+        let u = Utf8.feed utf8 t.output ~pos:old_filled ~len:produced in
+        if Utf8.is_invalid u then raise Bad_utf8;
+        u)
+      else utf8
     in
-    t.filled <- t.filled + produced;
-    (* zlib is done when it leaves room. *)
-    if produced = room then go (pos + used)
+    let pos = pos + used in
+    let ended = rc = 1 in
+    if pos < stop || (produced = room && not ended)
+    then (
+      if used = 0 && produced = 0 && not ended then failwith "decompression stalled";
+      go pos utf8)
+    else ended, utf8
   in
-  go 0
+  go pos utf8
 ;;
 
-(* What an empty message compresses to (RFC 7692, section 7.2.3.6). zlib is not
-   asked: with nothing new to flush it outputs nothing, not even the marker. *)
+let finish_bytes_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop ~marker_pos =
+  let ended, utf8 =
+    if pos < stop
+    then inflate_rest_bytes t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop
+    else false, utf8
+  in
+  let ended, utf8 =
+    if ended
+    then true, utf8
+    else
+      inflate_rest_bytes
+        t
+        stream
+        ~step:zlib_inflate_str_to_bytes
+        ~max_size
+        ~most
+        ~check_utf8
+        ~utf8
+        flush_marker
+        ~pos:marker_pos
+        ~stop:4
+  in
+  let is_whole = ended || zlib_is_between_blocks stream in
+  if not is_whole then failwith "a block is cut short";
+  if t.reset_inflate then zlib_inflate_reset stream;
+  if check_utf8 && not (Utf8.is_complete utf8) then raise Bad_utf8
+;;
+
+let decompress_into_bytes t ~oneshot ~step ~max_size ~check_utf8 src ~pos ~len =
+  if len = 0
+  then Ok ""
+  else (
+    t.filled <- 0;
+    let most = Int.max max_size (max_size + 1) |> Int.min Sys.max_string_length in
+    let stream = force t.inflate in
+    let counts = t.counts in
+    try
+      make_room_bytes t ~most;
+      let room = Int.min (Bytes.length t.output) most in
+      let rc =
+        oneshot stream src pos len t.output 0 room t.reset_inflate counts
+      in
+      let used = counts.(0) in
+      let produced = counts.(1) in
+      t.filled <- produced;
+      if rc = 4
+      then (
+        if produced > max_size then raise Over_max_size;
+        if check_utf8 && not (Utf8.is_complete (Utf8.feed Utf8.start t.output ~pos:0 ~len:produced))
+        then raise Bad_utf8;
+        let out = Bytes.To_string.sub t.output ~pos:0 ~len:produced in
+        clear_output t;
+        Ok out)
+      else if rc = -1
+      then failwith "invalid compressed data"
+      else if rc = -2
+      then failwith "a block is cut short"
+      else if rc = 2
+      then failwith "decompression stalled"
+      else (
+        if produced > max_size then raise Over_max_size;
+        let utf8 =
+          if check_utf8 && produced > 0
+          then (
+            let u = Utf8.feed Utf8.start t.output ~pos:0 ~len:produced in
+            if Utf8.is_invalid u then raise Bad_utf8;
+            u)
+          else Utf8.start
+        in
+        let next_pos, marker_pos =
+          if rc = 3 then pos + len, used - len else pos + used, 0
+        in
+        finish_bytes_slow
+          t
+          stream
+          ~step
+          ~max_size
+          ~most
+          ~check_utf8
+          ~utf8
+          src
+          ~pos:next_pos
+          ~stop:(pos + len)
+          ~marker_pos;
+        let out = Bytes.To_string.sub t.output ~pos:0 ~len:t.filled in
+        clear_output t;
+        Ok out)
+    with
+    | Over_max_size ->
+      clear_output t;
+      Error Too_big
+    | Bad_utf8 ->
+      clear_output t;
+      Error Invalid_utf8
+    | Failure msg ->
+      clear_output t;
+      Error (Corrupt msg))
+;;
+
+let decompress ?(check_utf8 = false) t ~max_size compressed =
+  decompress_into_bytes
+    t
+    ~oneshot:zlib_inflate_oneshot_str_to_bytes
+    ~step:zlib_inflate_str_to_bytes
+    ~max_size
+    ~check_utf8
+    compressed
+    ~pos:0
+    ~len:(String.length compressed)
+;;
+
+let decompress_bigstring ?(check_utf8 = false) t ~max_size buf ~pos ~len =
+  if pos < 0 || len < 0 || len > Bigstring.length buf - pos
+  then invalid_arg "Permessage_deflate.decompress_bigstring";
+  decompress_into_bytes
+    t
+    ~oneshot:zlib_inflate_oneshot_bs_to_bytes
+    ~step:zlib_inflate_bs_to_bytes
+    ~max_size
+    ~check_utf8
+    buf
+    ~pos
+    ~len
+;;
+
+(* Off-heap Bigstring decompression for zero-copy Direct mode. *)
+let inflate_rest_bs t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop =
+  let counts = t.counts in
+  let rec go pos utf8 =
+    make_room_bs t ~most;
+    let room = Int.min (Bigstring.length t.output_bs - t.filled_bs) (most - t.filled_bs) in
+    let old_filled = t.filled_bs in
+    let rc = step stream src pos (stop - pos) t.output_bs old_filled room counts in
+    if rc < 0 then failwith "invalid compressed data";
+    let used = counts.(0) in
+    let produced = counts.(1) in
+    t.filled_bs <- old_filled + produced;
+    if t.filled_bs > max_size then raise Over_max_size;
+    let utf8 =
+      if check_utf8 && produced > 0
+      then (
+        let u = Utf8.feed_bigstring utf8 t.output_bs ~pos:old_filled ~len:produced in
+        if Utf8.is_invalid u then raise Bad_utf8;
+        u)
+      else utf8
+    in
+    let pos = pos + used in
+    let ended = rc = 1 in
+    if pos < stop || (produced = room && not ended)
+    then (
+      if used = 0 && produced = 0 && not ended then failwith "decompression stalled";
+      go pos utf8)
+    else ended, utf8
+  in
+  go pos utf8
+;;
+
+let finish_bs_slow t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop ~marker_pos =
+  let ended, utf8 =
+    if pos < stop
+    then inflate_rest_bs t stream ~step ~max_size ~most ~check_utf8 ~utf8 src ~pos ~stop
+    else false, utf8
+  in
+  let ended, utf8 =
+    if ended
+    then true, utf8
+    else
+      inflate_rest_bs
+        t
+        stream
+        ~step:zlib_inflate_str_to_bs
+        ~max_size
+        ~most
+        ~check_utf8
+        ~utf8
+        flush_marker
+        ~pos:marker_pos
+        ~stop:4
+  in
+  let is_whole = ended || zlib_is_between_blocks stream in
+  if not is_whole then failwith "a block is cut short";
+  if t.reset_inflate then zlib_inflate_reset stream;
+  if check_utf8 && not (Utf8.is_complete utf8) then raise Bad_utf8
+;;
+
+let decompress_bigstring_direct ?(check_utf8 = false) t ~max_size buf ~pos ~len =
+  if pos < 0 || len < 0 || len > Bigstring.length buf - pos
+  then invalid_arg "Permessage_deflate.decompress_bigstring_direct";
+  if Bigstring.length t.output_bs > max_kept_output then t.output_bs <- empty_bigstring;
+  if len = 0
+  then Ok (empty_bigstring, 0)
+  else (
+    t.filled_bs <- 0;
+    let most = Int.max max_size (max_size + 1) |> Int.min Sys.max_string_length in
+    let stream = force t.inflate in
+    let counts = t.counts in
+    try
+      make_room_bs t ~most;
+      let room = Int.min (Bigstring.length t.output_bs) most in
+      let rc =
+        zlib_inflate_oneshot_bs_to_bs stream buf pos len t.output_bs 0 room t.reset_inflate counts
+      in
+      let used = counts.(0) in
+      let produced = counts.(1) in
+      t.filled_bs <- produced;
+      if rc = 4
+      then (
+        if produced > max_size then raise Over_max_size;
+        if check_utf8 && not (Utf8.is_valid_bigstring t.output_bs ~pos:0 ~len:produced)
+        then raise Bad_utf8;
+        Ok (t.output_bs, produced))
+      else if rc = -1
+      then failwith "invalid compressed data"
+      else if rc = -2
+      then failwith "a block is cut short"
+      else if rc = 2
+      then failwith "decompression stalled"
+      else (
+        if produced > max_size then raise Over_max_size;
+        let utf8 =
+          if check_utf8 && produced > 0
+          then (
+            let u = Utf8.feed_bigstring Utf8.start t.output_bs ~pos:0 ~len:produced in
+            if Utf8.is_invalid u then raise Bad_utf8;
+            u)
+          else Utf8.start
+        in
+        let next_pos, marker_pos =
+          if rc = 3 then pos + len, used - len else pos + used, 0
+        in
+        finish_bs_slow
+          t
+          stream
+          ~step:zlib_inflate_bs_to_bs
+          ~max_size
+          ~most
+          ~check_utf8
+          ~utf8
+          buf
+          ~pos:next_pos
+          ~stop:(pos + len)
+          ~marker_pos;
+        Ok (t.output_bs, t.filled_bs))
+    with
+    | Over_max_size ->
+      clear_output_bs t;
+      Error Too_big
+    | Bad_utf8 ->
+      clear_output_bs t;
+      Error Invalid_utf8
+    | Failure msg ->
+      clear_output_bs t;
+      Error (Corrupt msg))
+;;
+
+let decompress_bytes_direct ?(check_utf8 = false) t ~max_size bytes ~pos ~len =
+  if pos < 0 || len < 0 || len > Bytes.length bytes - pos
+  then invalid_arg "Permessage_deflate.decompress_bytes_direct";
+  if Bigstring.length t.output_bs > max_kept_output then t.output_bs <- empty_bigstring;
+  if len = 0
+  then Ok (empty_bigstring, 0)
+  else (
+    t.filled_bs <- 0;
+    let most = Int.max max_size (max_size + 1) |> Int.min Sys.max_string_length in
+    let stream = force t.inflate in
+    let src = Bytes.unsafe_to_string ~no_mutation_while_string_reachable:bytes in
+    try
+      finish_bs_slow
+        t
+        stream
+        ~step:zlib_inflate_str_to_bs
+        ~max_size
+        ~most
+        ~check_utf8
+        ~utf8:Utf8.start
+        src
+        ~pos
+        ~stop:(pos + len)
+        ~marker_pos:0;
+      Ok (t.output_bs, t.filled_bs)
+    with
+    | Over_max_size ->
+      clear_output_bs t;
+      Error Too_big
+    | Bad_utf8 ->
+      clear_output_bs t;
+      Error Invalid_utf8
+    | Failure msg ->
+      clear_output_bs t;
+      Error (Corrupt msg))
+;;
+
+let deflate_into t ~step src ~pos ~len =
+  let stream = force t.deflate in
+  let counts = t.counts in
+  let stop = pos + len in
+  let rec go pos =
+    make_room_def t;
+    let room = Bytes.length t.def_output - t.def_filled in
+    let rc =
+      step stream src pos (stop - pos) t.def_output t.def_filled room t.reset_deflate counts
+    in
+    if rc < 0 then failwith "zlib deflate failed";
+    let used = counts.(0) in
+    let produced = counts.(1) in
+    t.def_filled <- t.def_filled + produced;
+    if rc = 0 then go (pos + used)
+  in
+  go pos
+;;
+
 let compressed_empty = "\x00"
+let compressed_empty_bytes = Bytes.of_string "\x00"
+
+let compress_slice_into t src ~pos ~len =
+  if pos < 0 || len < 0 || len > String.length src - pos
+  then invalid_arg "Permessage_deflate.compress_slice_into";
+  if Bytes.length t.def_output > max_kept_output then t.def_output <- empty_bytes;
+  if len = 0
+  then compressed_empty_bytes, 1
+  else (
+    t.def_filled <- 0;
+    try
+      deflate_into t ~step:zlib_deflate_str_to_bytes src ~pos ~len;
+      t.def_output, t.def_filled - String.length flush_marker
+    with
+    | exn ->
+      clear_def_output t;
+      raise exn)
+;;
+
+let compress_bytes_into t src ~pos ~len =
+  if pos < 0 || len < 0 || len > Bytes.length src - pos
+  then invalid_arg "Permessage_deflate.compress_bytes_into";
+  let s = Bytes.unsafe_to_string ~no_mutation_while_string_reachable:src in
+  compress_slice_into t s ~pos ~len
+;;
+
+let compress_bigstring_into t src ~pos ~len =
+  if pos < 0 || len < 0 || len > Bigstring.length src - pos
+  then invalid_arg "Permessage_deflate.compress_bigstring_into";
+  if Bytes.length t.def_output > max_kept_output then t.def_output <- empty_bytes;
+  if len = 0
+  then compressed_empty_bytes, 1
+  else (
+    t.def_filled <- 0;
+    try
+      deflate_into t ~step:zlib_deflate_bs_to_bytes src ~pos ~len;
+      t.def_output, t.def_filled - String.length flush_marker
+    with
+    | exn ->
+      clear_def_output t;
+      raise exn)
+;;
+
+let trim t =
+  if Bigstring.length t.output_bs > max_kept_output then clear_output_bs t;
+  if Bytes.length t.def_output > max_kept_output then clear_def_output t
+;;
 
 let compress t = function
   | "" -> compressed_empty
   | message ->
-    t.filled <- 0;
-    (match deflate_all t message with
-     | () ->
-       if t.reset_deflate then deflate_reset (force t.deflate);
-       take_output t ~len:(t.filled - String.length flush_marker)
-     | exception exn ->
-       clear_output t;
-       raise exn)
+    let buf, len = compress_slice_into t message ~pos:0 ~len:(String.length message) in
+    let out = Bytes.To_string.sub buf ~pos:0 ~len in
+    clear_def_output t;
+    out
 ;;

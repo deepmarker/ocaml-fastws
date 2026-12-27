@@ -5,7 +5,8 @@
   (pps ppx_jane))
  (foreign_stubs
   (language c)
-  (names zlib_reset_stubs))
+  (names zlib_stubs))
+ (c_library_flags (-lz))
  (libraries
   digestif.c
   base64
@@ -14,5 +15,4 @@
   core_unix
   async
   logs
-  async-uri
-  camlzip))
+  async-uri))
