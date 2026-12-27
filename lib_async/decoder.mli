@@ -37,11 +37,17 @@ type progress =
 
 (** Decode the next [len] bytes, calling [f] on each message and control frame
     they complete, in order. A message comes as one final frame, unmasked and
-    decompressed. After an error, [t] must not be used again. *)
+    decompressed. If [stop ()] becomes [true] after a delivery, decoding stops
+    at once and partial state is dropped. After an error, [t] must not be used
+    again. *)
 val feed
-  :  t
+  :  ?stop:(unit -> bool)
+  -> t
   -> Bigstring.t
   -> pos:int
   -> len:int
   -> f:(Frame.t -> unit)
   -> (progress, violation) Result.t
+
+(** Drop any partial message or frame held by [t]. *)
+val clear : t -> unit

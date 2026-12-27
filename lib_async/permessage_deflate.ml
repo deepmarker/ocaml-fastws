@@ -39,7 +39,12 @@ module Agreement = struct
   let max_window_bits = 15
 
   let window_bits value =
-    let digits = String.strip value ~drop:(Char.equal '"') in
+    let digits =
+      let len = String.length value in
+      if len >= 2 && Char.equal value.[0] '"' && Char.equal value.[len - 1] '"'
+      then String.sub value ~pos:1 ~len:(len - 2)
+      else value
+    in
     List.range 8 max_window_bits ~stop:`inclusive
     |> List.find ~f:(fun bits -> String.equal (Int.to_string bits) digits)
   ;;
@@ -158,9 +163,7 @@ let of_params role params =
   Result.bind (Agreement.of_params ~is_offer:false params) ~f:(of_agreement role)
 ;;
 
-(* Whether the answer keeps to the offer (RFC 7692, section 7.1). A server must not
-   limit our window when we did not offer that it may, but it is not one of the
-   answers a client must fail on, and it costs nothing to respect. *)
+(* Whether the answer keeps to the offer (RFC 7692, section 7.1). *)
 let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
   let server_window_fits =
     match offer.server_max_window_bits, answer.server_max_window_bits with
@@ -168,7 +171,14 @@ let keeps_to (offer : Agreement.t) (answer : Agreement.t) =
     | Some _, None -> false
     | Some limit, Some bits -> bits <= limit
   in
+  let client_window_fits =
+    match offer.client_max_window_bits, answer.client_max_window_bits with
+    | _, None -> true
+    | None, Some _ -> false
+    | Some limit, Some bits -> bits <= limit
+  in
   server_window_fits
+  && client_window_fits
   && (answer.server_no_context_takeover || not offer.server_no_context_takeover)
 ;;
 
@@ -216,7 +226,12 @@ let max_kept_output = 1024 * 1024
 let make_room t ~most =
   if t.filled = Bytes.length t.output
   then (
-    let larger = Bytes.create (Int.max initial_output (2 * t.filled) |> Int.min most) in
+    let doubled =
+      if t.filled > Sys.max_string_length / 2
+      then Sys.max_string_length
+      else 2 * t.filled
+    in
+    let larger = Bytes.create (Int.max initial_output doubled |> Int.min most) in
     Bytes.blit ~src:t.output ~src_pos:0 ~dst:larger ~dst_pos:0 ~len:t.filled;
     t.output <- larger)
 ;;
@@ -307,7 +322,7 @@ let deflate_all t input =
   let stream = force t.deflate in
   let len = String.length input in
   let rec go pos =
-    make_room t ~most:Int.max_value;
+    make_room t ~most:Sys.max_string_length;
     let room = Bytes.length t.output - t.filled in
     let _, used, produced =
       Zlib.deflate_string
@@ -335,7 +350,11 @@ let compress t = function
   | "" -> compressed_empty
   | message ->
     t.filled <- 0;
-    deflate_all t message;
-    if t.reset_deflate then deflate_reset (force t.deflate);
-    take_output t ~len:(t.filled - String.length flush_marker)
+    (match deflate_all t message with
+     | () ->
+       if t.reset_deflate then deflate_reset (force t.deflate);
+       take_output t ~len:(t.filled - String.length flush_marker)
+     | exception exn ->
+       clear_output t;
+       raise exn)
 ;;

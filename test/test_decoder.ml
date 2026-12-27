@@ -93,6 +93,18 @@ let violations =
   let bad = [ "close 1002" ] in
   [ case "unmasked, to a server" ~role:`Server [ frame Text "a" ] bad
   ; case "masked, to a client" [ frame ~mask:key Text "a" ] bad
+  ; case "a short payload in a 16-bit length" [ "\x81\x7e\x00\x01a" ] bad
+  ; case "125 bytes in a 16-bit length" [ "\x81\x7e\x00\x7d" ^ String.make 125 'a' ] bad
+  ; case "a short payload in a 64-bit length"
+      [ "\x81\x7f" ^ String.make 7 '\x00' ^ "\x01a" ]
+      bad
+  ; case "a masked non-minimal length" ~role:`Server
+      [ "\x81\xfe\x00\x01" ^ key ^ "\x60" ]
+      bad
+  ; case "a 64-bit length with MSB set" [ "\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xff" ] bad
+  ; case "MSB set even without a size limit" ~max_message_size:Int.max_value
+      [ "\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x01a" ]
+      bad
   ; case "an orphan continuation" [ frame Continuation "a" ] bad
   ; case "interleaved messages" [ frame ~final:false Text "a"; frame Text "b" ] bad
   ; case "a fragmented ping" [ frame ~final:false Ping "a" ] bad
@@ -132,6 +144,49 @@ let a_violation_frees () =
   check_kept "of the protocol" (frame Text "b");
   check_kept "of UTF-8, at the end" (frame Continuation "\xe2");
   check_kept "of UTF-8, inside a frame" (String.prefix (frame Continuation "\xffbc") 3)
+;;
+
+(* Stopping after a Close frame discards the partial fragmented message and does
+   not decode or decompress anything that follows in the same chunk. *)
+let stop_frees_and_halts () =
+  let t = Decoder.create ~max_message_size:10_000_000 `Client in
+  let bytes =
+    frame ~final:false Text (String.make 1_000_000 'a') ^ frame Close "" ^ frame Text "late"
+  in
+  let buf = Bigstring.of_string bytes in
+  let stopped = ref false in
+  let seen = ref [] in
+  let f (fr : Frame.t) =
+    seen := fr.header.opcode :: !seen;
+    if Frame.is_close fr then stopped := true
+  in
+  (match
+     Decoder.feed ~stop:(fun () -> !stopped) t buf ~pos:0 ~len:(String.length bytes) ~f
+   with
+   | Ok `Continue -> ()
+   | Ok (`Consumed _ | `Paused _) | Error _ -> fail "expected stopped continue");
+  check int "only the Close was delivered" 1 (List.length !seen);
+  let kept = Obj.reachable_words (Obj.repr t) * Sys.word_size_in_bits / 8 in
+  check bool "partial fragment freed" true (kept < 1_000)
+;;
+
+(* A large announced length does not reserve megabytes after one payload byte. *)
+let fake_header_bounds_reservation () =
+  let t = Decoder.create ~max_message_size:10_000_000 `Client in
+  (* 4 MiB announced, only 1 byte sent *)
+  let bytes = "\x82\x7f\x00\x00\x00\x00\x00\x40\x00\x00a" in
+  let buf = Bigstring.of_string bytes in
+  (match Decoder.feed t buf ~pos:0 ~len:(String.length bytes) ~f:ignore with
+   | Ok `Continue -> ()
+   | Ok (`Consumed _ | `Paused _) | Error _ -> fail "expected partial frame");
+  let kept = Obj.reachable_words (Obj.repr t) * Sys.word_size_in_bits / 8 in
+  check bool (sprintf "reserved %d bytes" kept) true (kept < 100_000)
+;;
+
+let negative_max_size () =
+  check_raises "negative max_message_size"
+    (Invalid_argument "Decoder.create: negative max_message_size") (fun () ->
+      ignore (Decoder.create ~max_message_size:(-1) `Client))
 ;;
 
 let deflate = []
@@ -175,7 +230,6 @@ let sizes =
       [ frame ~final:false Text (a 6); frame Continuation (a 6) ]
       big
   ; case "a header is enough" [ "\x82\x7f\x00\x00\x00\x10\x00\x00\x00\x00" ] big
-  ; case "a negative length" [ "\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xff" ] big
   ; case "2^62" [ "\x82\x7f\x40\x00\x00\x00\x00\x00\x00\x00" ] big
   ; case "a zip bomb" ~max_message_size:10_000 ~deflate
       [ frame ~rsv:4 Text (bomb ()) ]
@@ -320,9 +374,14 @@ let () =
     ; ( "violations"
       , test_case "fails fast" `Quick fails_fast
         :: test_case "frees" `Quick a_violation_frees
+        :: test_case "stop frees and halts" `Quick stop_frees_and_halts
         :: violations )
     ; "reserved bits", reserved_bits
-    ; "sizes", test_case "large messages pause" `Quick large_messages_pause :: sizes
+    ; ( "sizes"
+      , test_case "large messages pause" `Quick large_messages_pause
+        :: test_case "fake header bounds reservation" `Quick fake_header_bounds_reservation
+        :: test_case "negative max_message_size" `Quick negative_max_size
+        :: sizes )
     ; ( "parts"
       , [ test_case "UTF-8" `Quick utf8_agrees_with_stdlib
         ; test_case "masking" `Quick mask_in_pieces

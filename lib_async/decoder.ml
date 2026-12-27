@@ -37,6 +37,8 @@ type progress =
   ]
 
 let create ?deflate ~max_message_size role =
+  if max_message_size < 0
+  then invalid_arg "Decoder.create: negative max_message_size";
   { role; deflate; max_message_size; message = None; frame = None; given = 0 }
 ;;
 
@@ -130,10 +132,9 @@ let open_frame t (header : Header.t) =
 ;;
 
 (* A header is believed up to this length. Past it, memory follows the bytes
-   that did arrive: a header of ten bytes must not reserve the largest
-   message. Up to it, what a false one reserves is only addresses: the system
-   gives the memory as it is written to. *)
-let believed_length = 4 * 1024 * 1024
+   that did arrive: a header of ten bytes must not reserve megabytes of heap
+   before payload bytes arrive. *)
+let believed_length = 64 * 1024
 
 (* Room for [extra] more bytes. The buffer ends up exactly as long as a message
    that comes in one frame, so that it need not be copied. *)
@@ -225,27 +226,48 @@ let close_frame t { header; into; _ } ~f =
     Result.map (message_payload t into) ~f:(deliver t into ~f)
 ;;
 
+let clear t =
+  t.message <- None;
+  t.frame <- None
+;;
+
 (* [pos] is the first byte not decoded yet, of a chunk from [start] to
    [stop]. *)
-let rec decode t buf ~start ~pos ~stop ~f =
+let rec decode t buf ~start ~pos ~stop ~should_stop ~f =
   match t.frame with
-  | Some frame -> decode_payload t frame buf ~start ~pos ~stop ~f
+  | Some frame -> decode_payload t frame buf ~start ~pos ~stop ~should_stop ~f
   | None ->
     (match stop - pos with
      | 0 -> Ok `Continue
      | 1 -> Ok (`Consumed (pos - start, `Need 2))
-     | len -> decode_header t buf ~start ~pos ~stop ~len ~f)
+     | len -> decode_header t buf ~start ~pos ~stop ~len ~should_stop ~f)
 
-and decode_header t buf ~start ~pos ~stop ~len ~f =
+and decode_header t buf ~start ~pos ~stop ~len ~should_stop ~f =
   match Header.parse buf ~pos ~len with
   | `Need n -> Ok (`Consumed (pos - start, `Need n))
+  (* RFC 6455, section 5.2: the most significant bit of a 64-bit length MUST be
+     0, and every payload length MUST use the minimal number of bytes. *)
+  | `Ok (_, (10 | 14)) when Char.to_int (Bigstring.get buf (pos + 2)) land 0x80 <> 0 ->
+    protocol_error "64-bit payload length has most significant bit set"
+  | `Ok ({ length; _ }, (4 | 8)) when length < 126 ->
+    protocol_error "non-minimal payload length"
+  | `Ok ({ length; _ }, (10 | 14)) when length < 65536 ->
+    protocol_error "non-minimal payload length"
   | `Ok (header, size) ->
     (match check_header t header with
      | Error _ as e -> e
      | Ok () ->
-       decode_payload t (open_frame t header) buf ~start ~pos:(pos + size) ~stop ~f)
+       decode_payload
+         t
+         (open_frame t header)
+         buf
+         ~start
+         ~pos:(pos + size)
+         ~stop
+         ~should_stop
+         ~f)
 
-and decode_payload t frame buf ~start ~pos ~stop ~f =
+and decode_payload t frame buf ~start ~pos ~stop ~should_stop ~f =
   let len = Int.min (stop - pos) (frame.header.length - frame.received) in
   append frame buf ~pos ~len;
   if Utf8.is_invalid frame.into.utf8
@@ -259,20 +281,20 @@ and decode_payload t frame buf ~start ~pos ~stop ~f =
     let pos = pos + len in
     match close_frame t frame ~f with
     | Error _ as e -> e
+    | Ok () when should_stop () ->
+      clear t;
+      Ok `Continue
     | Ok () when t.given >= max_given && pos < stop -> Ok (`Paused (pos - start))
-    | Ok () -> decode t buf ~start ~pos ~stop ~f)
+    | Ok () -> decode t buf ~start ~pos ~stop ~should_stop ~f)
 ;;
 
-let forget_message t =
-  t.message <- None;
-  t.frame <- None
-;;
+let never_stop () = false
 
 (* The connection of a peer that broke the protocol lives on for a while, to say
    so. What it had sent of a message does not. *)
-let feed t buf ~pos ~len ~f =
+let feed ?(stop = never_stop) t buf ~pos ~len ~f =
   t.given <- 0;
-  let result = decode t buf ~start:pos ~pos ~stop:(pos + len) ~f in
-  if Result.is_error result then forget_message t;
+  let result = decode t buf ~start:pos ~pos ~stop:(pos + len) ~should_stop:stop ~f in
+  if Result.is_error result then clear t;
   result
 ;;

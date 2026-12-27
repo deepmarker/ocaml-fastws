@@ -31,6 +31,9 @@ type ('r, 'w) t =
   ; of_frame : Frame.t -> 'r
   ; to_user : 'r Pipe.Writer.t
   ; from_user : 'w Pipe.Reader.t
+  ; flush_target : Writer.t option ref
+    (** The pipe keeps its consumer after close. The consumer holds only this
+        reference, cleared when nothing more can be flushed. *)
   ; too_late : unit Deferred.t
     (** {!close_timeout} after the user closed the connection, or after it was over:
         the socket is closed, whatever is left to send. *)
@@ -53,8 +56,10 @@ let close_timeout = Time_ns.Span.of_int_sec 5
 let start_deadline ~from_user writer =
   let too_late = Ivar.create () in
   let start () =
-    let timer = Clock_ns.Event.run_after close_timeout (Ivar.fill_exn too_late) () in
-    upon (Writer.close_finished writer) (Clock_ns.Event.abort_if_possible timer)
+    if not (Deferred.is_determined (Writer.close_finished writer))
+    then (
+      let timer = Clock_ns.Event.run_after close_timeout (Ivar.fill_exn too_late) () in
+      upon (Writer.close_finished writer) (Clock_ns.Event.abort_if_possible timer))
   in
   upon (Pipe.closed from_user) start;
   Ivar.read too_late
@@ -65,6 +70,7 @@ let start_deadline ~from_user writer =
 let finish t =
   if not (is_over t)
   then (
+    t.flush_target := None;
     Ivar.fill_exn t.over ();
     Pipe.close t.to_user;
     Pipe.close_read t.from_user;
@@ -168,7 +174,11 @@ let compress deflate (frame : Frame.t) =
 let rec send_messages t ~to_frame messages =
   match Queue.dequeue messages with
   | None -> Deferred.unit
-  | Some _ when is_over t || t.sender.close_sent -> Deferred.unit
+  | Some _ when is_over t || t.sender.close_sent ->
+    (* A Close can precede other messages in the same batch. The pipe already
+       considers the batch read, but its tail will never go out. *)
+    t.flush_target := None;
+    Deferred.unit
   | Some message ->
     (match to_frame message with
      | frame -> send t.sender frame
@@ -183,14 +193,15 @@ let rec send_messages t ~to_frame messages =
 ;;
 
 let send_all t ~to_frame =
+  let target = t.flush_target in
   let downstream_flushed () =
-    if is_over t
-    then return `Reader_closed
-    else
-      Writer.flushed_or_failed_with_result t.sender.writer
-      >>| function
-      | Flushed _ -> `Ok
-      | Consumer_left | Error | Force_closed -> `Reader_closed
+    match !target with
+    | None -> return `Reader_closed
+    | Some writer ->
+      Writer.flushed_or_failed_with_result writer
+      >>| (function
+       | Flushed _ -> `Ok
+       | Consumer_left | Error | Force_closed -> `Reader_closed)
   in
   let consumer = Pipe.add_consumer t.from_user ~downstream_flushed in
   (t.too_late >>> fun () -> finish t);
@@ -203,13 +214,26 @@ let send_all t ~to_frame =
    Close frame goes out behind the answers. *)
 let last_words = Time_ns.Span.of_int_sec 1
 
+let is_closing_locally t =
+  Pipe.is_closed t.to_user || Pipe.is_closed t.from_user || t.sender.close_sent
+;;
+
 let end_with t close =
   t.last_frame <- Some close;
-  let answered =
-    Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed t.from_user
+  let wait =
+    if is_closing_locally t
+    then
+      (* The user already initiated close; let queued writes finish within
+         [close_timeout] rather than truncating them to [last_words]. *)
+      Deferred.any_unit [ (Pipe.downstream_flushed t.from_user >>| ignore); t.too_late ]
+    else (
+      let answered =
+        Pipe.downstream_flushed t.to_user >>= fun _ -> Pipe.downstream_flushed t.from_user
+      in
+      Clock_ns.with_timeout last_words answered >>| ignore)
   in
-  Clock_ns.with_timeout last_words answered
-  >>> fun _ ->
+  wait
+  >>> fun () ->
   send t.sender close;
   finish t
 ;;
@@ -268,9 +292,10 @@ let deliver t frame =
 let on_frame t (frame : Frame.t) =
   Logs.debug ~src:t.sender.src (fun m -> m "<- %a" Frame.pp frame);
   match frame.header.opcode with
-  | (Text | Binary | Close) when Pipe.is_closed t.to_user ->
-    (* The user has closed the connection. A message comes too late, and a Close
-       frame is only the peer's answer to ours, which goes out if it has not yet. *)
+  | (Text | Binary | Close | Pong) when is_closing_locally t ->
+    (* The user has closed the connection. A message or pong comes too late, and
+       a Close frame is only the peer's answer to ours, which goes out if it has
+       not yet. *)
     if Frame.is_close frame then End (Frame.String.close ()) else Read_on
   | Text | Binary -> deliver t frame
   | Ping ->
@@ -302,27 +327,33 @@ let receive t frame =
    not under it. *)
 let handle_chunk t decoder =
   let f = receive t in
-  (* The chunk ends at [stop], and is decoded up to [pos]. *)
-  let rec go buf ~start ~pos ~stop =
+  let stop () = has_ended t in
+  (* The chunk ends at [stop_pos], and is decoded up to [pos]. *)
+  let rec go buf ~start ~pos ~stop_pos =
     if has_ended t
-    then return `Continue
+    then (
+      Decoder.clear decoder;
+      return `Continue)
     else (
       match
         Scheduler.within_context t.context (fun () ->
-          Decoder.feed decoder buf ~pos ~len:(stop - pos) ~f)
+          Decoder.feed ~stop decoder buf ~pos ~len:(stop_pos - pos) ~f)
       with
       | Error () ->
         (* The exception is with the monitor of [context]. *)
+        Decoder.clear decoder;
         finish t;
         return `Continue
-      | Ok (Ok _) when has_ended t -> return `Continue
+      | Ok (Ok _) when has_ended t ->
+        Decoder.clear decoder;
+        return `Continue
       | Ok (Ok progress) ->
         Pipe.pushback t.to_user
         >>= fun () ->
         (match progress with
          | `Continue -> return `Continue
          | `Consumed (n, need) -> return (`Consumed (pos - start + n, need))
-         | `Paused n -> go buf ~start ~pos:(pos + n) ~stop)
+         | `Paused n -> go buf ~start ~pos:(pos + n) ~stop_pos)
       | Ok (Error { status; reason }) ->
         if not (has_ended t)
         then (
@@ -331,7 +362,7 @@ let handle_chunk t decoder =
           end_with t (Frame.String.closef ~status "%s" reason));
         return `Continue)
   in
-  fun buf ~pos ~len -> go buf ~start:pos ~pos ~stop:(pos + len)
+  fun buf ~pos ~len -> go buf ~start:pos ~pos ~stop_pos:(pos + len)
 ;;
 
 let receive_all t decoder r =
@@ -439,6 +470,14 @@ let create
       reader
       writer
   =
+  if max_message_size < 0
+  then invalid_arg "Fastws_async: max_message_size must be non-negative";
+  Option.iter hb ~f:(fun span ->
+    if Time_ns.Span.( <= ) span Time_ns.Span.zero
+    then invalid_arg "Fastws_async: hb must be positive");
+  Option.iter max_idle ~f:(fun span ->
+    if Time_ns.Span.( <= ) span Time_ns.Span.zero
+    then invalid_arg "Fastws_async: max_idle must be positive");
   let r, to_user = Pipe.create () in
   let from_user, w = Pipe.create () in
   let next_key =
@@ -459,6 +498,7 @@ let create
     ; of_frame
     ; to_user
     ; from_user
+    ; flush_target = ref (Some writer)
     ; too_late = start_deadline ~from_user writer
     ; context = Scheduler.current_execution_context ()
     }
@@ -478,8 +518,11 @@ let create
   (* The functions given may be about the connection. By the next cycle the caller
      has it, short of a program too busy to finish this one: waiting for that too
      could take as long as it is busy. *)
-  upon (Scheduler.yield ()) (fun () -> receive_all t decoder reader);
-  (* Neither side uses it once the connection is over. *)
-  upon (Ivar.read t.over) (fun () -> Option.iter deflate ~f:Permessage_deflate.close);
+  upon (Scheduler.yield ()) (fun () ->
+    if not (has_ended t) then receive_all t decoder reader);
+  (* Neither side uses them once the connection is over. *)
+  upon (Ivar.read t.over) (fun () ->
+    Decoder.clear decoder;
+    Option.iter deflate ~f:Permessage_deflate.close);
   r, w
 ;;

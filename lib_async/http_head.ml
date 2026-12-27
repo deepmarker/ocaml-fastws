@@ -87,18 +87,29 @@ let read ~max_bytes r =
 ;;
 
 let write w { first_line; headers } =
-  let lines =
-    first_line
-    :: List.map (Httpun.Headers.to_list headers) ~f:(fun (name, value) ->
-      name ^ ": " ^ value)
+  let header_list = Httpun.Headers.to_list headers in
+  let bad_header =
+    List.find_map header_list ~f:(fun (name, value) ->
+      if not (is_token name)
+      then Some (sprintf "invalid header name %S" name)
+      else if not (is_clean value)
+      then Some (sprintf "a control character in %S" (name ^ ": " ^ value))
+      else None)
   in
-  match List.find lines ~f:(Fn.non is_clean) with
-  | Some line -> Error (sprintf "a control character in %S" line)
-  | None when Writer.is_closed w -> Error "the writer is closed"
-  | None ->
-    List.iter lines ~f:(fun line ->
-      Writer.write w line;
-      Writer.write w "\r\n");
-    Writer.write w "\r\n";
-    Ok ()
+  if not (is_clean first_line)
+  then Error (sprintf "a control character in %S" first_line)
+  else (
+    match bad_header with
+    | Some err -> Error err
+    | None when Writer.is_closed w -> Error "the writer is closed"
+    | None ->
+      Writer.write w first_line;
+      Writer.write w "\r\n";
+      List.iter header_list ~f:(fun (name, value) ->
+        Writer.write w name;
+        Writer.write w ": ";
+        Writer.write w value;
+        Writer.write w "\r\n");
+      Writer.write w "\r\n";
+      Ok ())
 ;;
