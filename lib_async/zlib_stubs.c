@@ -81,8 +81,8 @@ CAMLprim value fastws_zlib_deflate_init(value level, value window_bits) {
   int wb = Int_val(window_bits);
   if (wb < 9 || wb > 15)
     caml_invalid_argument("fastws_zlib_deflate_init: invalid window_bits");
-  /* Raw deflate with memLevel=8 allocates roughly 4 * 2^wb + 64 KiB. */
-  mlsize_t mem = ((mlsize_t)1 << (wb + 2)) + 65536;
+  /* Raw deflate with memLevel=8 allocates roughly 4 * 2^wb + 128 KiB. */
+  mlsize_t mem = ((mlsize_t)1 << (wb + 2)) + 131072;
   v = caml_alloc_custom_mem(&fastws_zstream_ops, sizeof(fastws_zstream), mem);
   fastws_zstream *s = Zs_val(v);
   s->zs = NULL;
@@ -205,8 +205,8 @@ static const unsigned char flush_marker[4] = { 0x00, 0x00, 0xff, 0xff };
    Returns:
      4 = complete message decoded into dst[0..produced) (and reset if requested)
      0 = partial (dst filled or more input remains; caller continues with step)
-     1 = input ended on BFINAL with dst full (caller checks max_size / loops)
      2 = stalled (Z_BUF_ERROR on input before completion)
+     3 = input consumed, flush marker filled dst (used = src_len + marker_used)
     -1 = corrupt deflate data
     -2 = block cut short (not between blocks after flush marker) */
 static int inflate_one_shot_raw(
@@ -248,7 +248,7 @@ static int inflate_one_shot_raw(
   if (u2 < 4 || (p1 + p2 == dst_len && rc2 != 1)) {
     /* Rare: the 4-byte flush marker itself filled [dst]. Tell caller input is
        consumed, with [u2] bytes of flush marker already consumed. */
-    *out_used = u1 + u2; /* caller knows u1 == src_len so marker_pos = out_used - src_len */
+    *out_used = u1 + u2;
     *out_produced = p1 + p2;
     return 3;
   }
@@ -297,226 +297,70 @@ static int deflate_step_raw(
     }
     return 0; /* more room needed */
   }
-  if (rc == Z_BUF_ERROR) return 0;
+  if (rc == Z_BUF_ERROR) return 2;
   return -1;
 }
 
 /* [@@noalloc] native stubs: write [used; produced] as immediate ints into
    a caller-owned 2-element [int array] and return status as immediate int. */
 
-CAMLprim value fastws_zlib_inflate_str_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)String_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
+#define SRC_STR(v) ((const unsigned char *)String_val(v))
+#define SRC_BS(v)  ((const unsigned char *)Caml_ba_data_val(v))
+#define DST_BYT(v) ((unsigned char *)Bytes_val(v))
+#define DST_BS(v)  ((unsigned char *)Caml_ba_data_val(v))
 
-CAMLprim value fastws_zlib_inflate_str_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_str_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
-}
+#define DEFINE_INFLATE_STEP(NAME, SRC_PTR, DST_PTR)                               \
+  CAMLprim value NAME(                                                            \
+      value v_stream, value v_src, value v_src_pos, value v_src_len,              \
+      value v_dst, value v_dst_pos, value v_dst_len, value v_counts)              \
+  {                                                                               \
+    size_t used = 0, produced = 0;                                                \
+    int rc = inflate_step_raw(                                                    \
+        Zs_val(v_stream),                                                         \
+        SRC_PTR(v_src) + Long_val(v_src_pos), (size_t)Long_val(v_src_len),        \
+        DST_PTR(v_dst) + Long_val(v_dst_pos), (size_t)Long_val(v_dst_len),        \
+        &used, &produced);                                                        \
+    Field(v_counts, 0) = Val_long(used);                                          \
+    Field(v_counts, 1) = Val_long(produced);                                      \
+    return Val_int(rc);                                                           \
+  }                                                                               \
+  CAMLprim value NAME##_bc(value *argv, int argn) {                               \
+    (void)argn;                                                                   \
+    return NAME(argv[0], argv[1], argv[2], argv[3],                               \
+                argv[4], argv[5], argv[6], argv[7]);                              \
+  }
 
-CAMLprim value fastws_zlib_inflate_oneshot_str_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len,
-    value v_reset, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_one_shot_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)String_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      Bool_val(v_reset),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
+#define DEFINE_RESET_STUB(NAME, RAW_FN, SRC_PTR, DST_PTR)                         \
+  CAMLprim value NAME(                                                            \
+      value v_stream, value v_src, value v_src_pos, value v_src_len,              \
+      value v_dst, value v_dst_pos, value v_dst_len,                              \
+      value v_reset, value v_counts)                                              \
+  {                                                                               \
+    size_t used = 0, produced = 0;                                                \
+    int rc = RAW_FN(                                                              \
+        Zs_val(v_stream),                                                         \
+        SRC_PTR(v_src) + Long_val(v_src_pos), (size_t)Long_val(v_src_len),        \
+        DST_PTR(v_dst) + Long_val(v_dst_pos), (size_t)Long_val(v_dst_len),        \
+        Bool_val(v_reset),                                                        \
+        &used, &produced);                                                        \
+    Field(v_counts, 0) = Val_long(used);                                          \
+    Field(v_counts, 1) = Val_long(produced);                                      \
+    return Val_int(rc);                                                           \
+  }                                                                               \
+  CAMLprim value NAME##_bc(value *argv, int argn) {                               \
+    (void)argn;                                                                   \
+    return NAME(argv[0], argv[1], argv[2], argv[3],                               \
+                argv[4], argv[5], argv[6], argv[7], argv[8]);                     \
+  }
 
-CAMLprim value fastws_zlib_inflate_oneshot_str_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_oneshot_str_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
-}
+DEFINE_INFLATE_STEP(fastws_zlib_inflate_str_to_bytes, SRC_STR, DST_BYT)
+DEFINE_INFLATE_STEP(fastws_zlib_inflate_bs_to_bytes,  SRC_BS,  DST_BYT)
+DEFINE_INFLATE_STEP(fastws_zlib_inflate_str_to_bs,    SRC_STR, DST_BS)
+DEFINE_INFLATE_STEP(fastws_zlib_inflate_bs_to_bs,     SRC_BS,  DST_BS)
 
-CAMLprim value fastws_zlib_inflate_bs_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)Caml_ba_data_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
+DEFINE_RESET_STUB(fastws_zlib_inflate_oneshot_str_to_bytes, inflate_one_shot_raw, SRC_STR, DST_BYT)
+DEFINE_RESET_STUB(fastws_zlib_inflate_oneshot_bs_to_bytes,  inflate_one_shot_raw, SRC_BS,  DST_BYT)
+DEFINE_RESET_STUB(fastws_zlib_inflate_oneshot_bs_to_bs,     inflate_one_shot_raw, SRC_BS,  DST_BS)
 
-CAMLprim value fastws_zlib_inflate_bs_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_bs_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
-}
-
-CAMLprim value fastws_zlib_inflate_oneshot_bs_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len,
-    value v_reset, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_one_shot_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)Caml_ba_data_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      Bool_val(v_reset),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_inflate_oneshot_bs_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_oneshot_bs_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
-}
-
-CAMLprim value fastws_zlib_inflate_str_to_bs(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)String_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Caml_ba_data_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_inflate_str_to_bs_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_str_to_bs(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
-}
-
-CAMLprim value fastws_zlib_inflate_bs_to_bs(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)Caml_ba_data_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Caml_ba_data_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_inflate_bs_to_bs_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_bs_to_bs(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
-}
-
-CAMLprim value fastws_zlib_inflate_oneshot_bs_to_bs(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len,
-    value v_reset, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = inflate_one_shot_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)Caml_ba_data_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Caml_ba_data_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      Bool_val(v_reset),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_inflate_oneshot_bs_to_bs_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_inflate_oneshot_bs_to_bs(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
-}
-
-CAMLprim value fastws_zlib_deflate_str_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len,
-    value v_reset, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = deflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)String_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      Bool_val(v_reset),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_deflate_str_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_deflate_str_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
-}
-
-CAMLprim value fastws_zlib_deflate_bs_to_bytes(
-    value v_stream, value v_src, value v_src_pos, value v_src_len,
-    value v_dst, value v_dst_pos, value v_dst_len,
-    value v_reset, value v_counts)
-{
-  size_t used = 0, produced = 0;
-  int rc = deflate_step_raw(
-      Zs_val(v_stream),
-      (const unsigned char *)Caml_ba_data_val(v_src) + Long_val(v_src_pos),
-      (size_t)Long_val(v_src_len),
-      (unsigned char *)Bytes_val(v_dst) + Long_val(v_dst_pos),
-      (size_t)Long_val(v_dst_len),
-      Bool_val(v_reset),
-      &used, &produced);
-  Field(v_counts, 0) = Val_long(used);
-  Field(v_counts, 1) = Val_long(produced);
-  return Val_int(rc);
-}
-
-CAMLprim value fastws_zlib_deflate_bs_to_bytes_bc(value *argv, int argn) {
-  (void)argn;
-  return fastws_zlib_deflate_bs_to_bytes(
-      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
-}
+DEFINE_RESET_STUB(fastws_zlib_deflate_str_to_bs, deflate_step_raw, SRC_STR, DST_BS)
+DEFINE_RESET_STUB(fastws_zlib_deflate_bs_to_bs,  deflate_step_raw, SRC_BS,  DST_BS)

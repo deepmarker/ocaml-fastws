@@ -55,7 +55,7 @@ val decompress_bigstring
 
 (** Decompress a slice of a [Bigstring.t] into [t]'s reusable off-heap
     [Bigstring.t] output buffer, returning [(buf, len)] valid until the next
-    call on [t] or {!close}. Zero OCaml heap allocation. *)
+    call on [t] or {!close}. The returned slice avoids a payload copy. *)
 val decompress_bigstring_direct
   :  ?check_utf8:bool
   -> t
@@ -65,24 +65,15 @@ val decompress_bigstring_direct
   -> len:int
   -> (Bigstring.t * int, error) Result.t
 
-val decompress_bytes_direct
-  :  ?check_utf8:bool
-  -> t
-  -> max_size:int
-  -> Bytes.t
-  -> pos:int
-  -> len:int
-  -> (Bigstring.t * int, error) Result.t
-
 val compress : t -> string -> string
 
-(** Compress [src[pos..pos+len)] into [t]'s reusable buffer, returning
-    [(bytes, len)] valid until the next call on [t] or {!close}. *)
-val compress_slice_into : t -> string -> pos:int -> len:int -> Bytes.t * int
+(** Compress [src[pos..pos+len)] into [t]'s reusable off-heap [Bigstring.t]
+    buffer, returning [(buf, len)] valid until the next call on [t] or
+    {!close}. *)
+val compress_slice_into : t -> string -> pos:int -> len:int -> Bigstring.t * int
 
-val compress_bytes_into : t -> Bytes.t -> pos:int -> len:int -> Bytes.t * int
-
-val compress_bigstring_into : t -> Bigstring.t -> pos:int -> len:int -> Bytes.t * int
+val compress_bytes_into : t -> Bytes.t -> pos:int -> len:int -> Bigstring.t * int
+val compress_bigstring_into : t -> Bigstring.t -> pos:int -> len:int -> Bigstring.t * int
 
 (** Drop oversized (> 1 MiB) reusable direct/deflate scratch buffers after a
     caller has finished consuming them. *)

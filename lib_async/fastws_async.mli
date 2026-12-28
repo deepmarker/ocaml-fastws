@@ -346,6 +346,10 @@ module Direct : sig
 
   (** Start reading frames and deliver completed messages to [on_message] until
       the connection ends. Resolves when the connection is over.
+
+      An exception raised by [on_message] (or [on_pong] / [on_close]) logs an
+      error, closes the connection with 1003, and is sent to [?monitor] if one
+      was given (otherwise [run] resolves normally without re-raising).
       @raise Invalid_argument if {!run} was already called on this connection. *)
   val run
     :  t

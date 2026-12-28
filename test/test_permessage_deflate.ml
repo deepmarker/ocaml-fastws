@@ -299,16 +299,18 @@ let direct_and_slice_api () =
     let padded = "xx" ^ m ^ "yy" in
     let b, clen = Deflate.compress_slice_into s padded ~pos:2 ~len:(String.length m) in
     let bs_out =
-      match Deflate.decompress_bytes_direct c ~max_size:no_limit b ~pos:0 ~len:clen with
+      match
+        Deflate.decompress_bigstring_direct c ~max_size:no_limit b ~pos:0 ~len:clen
+      with
       | Ok x -> x
-      | Error _ -> fail "decompress_bytes_direct failed"
+      | Error _ -> fail "decompress_bigstring_direct failed"
     in
-    check string "slice -> bytes_direct" m (Bigstring.To_string.sub (fst bs_out) ~pos:0 ~len:(snd bs_out));
+    check string "slice -> bigstring_direct" m
+      (Bigstring.To_string.sub (fst bs_out) ~pos:0 ~len:(snd bs_out));
     let bs_in = Bigstring.of_string padded in
     let b2, clen2 = Deflate.compress_bigstring_into c bs_in ~pos:2 ~len:(String.length m) in
-    let comp_bs = Bigstring.of_bytes (Bytes.sub b2 ~pos:0 ~len:clen2) in
     let out =
-      match Deflate.decompress_bigstring s ~max_size:no_limit comp_bs ~pos:0 ~len:clen2 with
+      match Deflate.decompress_bigstring s ~max_size:no_limit b2 ~pos:0 ~len:clen2 with
       | Ok x -> x
       | Error _ -> fail "decompress_bigstring failed"
     in
@@ -317,6 +319,26 @@ let direct_and_slice_api () =
     Deflate.trim c);
   Deflate.close s;
   Deflate.close c
+;;
+
+let deflate_buffer_boundary () =
+  (* Exercise incompressible payloads around the 16 KiB initial deflate buffer
+     boundary (where the first deflate step fills the output buffer exactly). *)
+  let rand = Random.State.make [| 12345 |] in
+  let noise =
+    String.init 16_400 ~f:(fun _ -> Char.of_int_exn (Random.State.int rand 256))
+  in
+  for len = 16_370 to 16_390 do
+    let s1 = create `Server []
+    and c1 = create `Client [] in
+    let msg = String.sub noise ~pos:0 ~len in
+    let b, clen = Deflate.compress_slice_into s1 msg ~pos:0 ~len in
+    (match Deflate.decompress_bigstring c1 ~max_size:no_limit b ~pos:0 ~len:clen with
+     | Ok plain -> check string (sprintf "16KiB boundary len=%d" len) msg plain
+     | Error _ -> failf "16KiB boundary len=%d failed" len);
+    Deflate.close s1;
+    Deflate.close c1
+  done
 ;;
 
 let () =
@@ -335,6 +357,7 @@ let () =
         ; test_case "answers" `Quick answers
         ; test_case "a promised window" `Quick promised_window
         ; test_case "incremental UTF-8 aborts early" `Quick incremental_utf8
+        ; test_case "16 KiB deflate buffer boundary" `Quick deflate_buffer_boundary
         ; test_case "direct and slice API" `Quick direct_and_slice_api
         ] )
     ]

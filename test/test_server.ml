@@ -1662,6 +1662,85 @@ let direct_waits_for_its_answers () =
   Pipe.close from_peer
 ;;
 
+let direct_pending_replies () =
+  let module Replies = Fastws_async__.Pending_replies in
+  let replies = Replies.create () in
+  let kib n = Int63.of_int (n * 1024) in
+  let record ~before ~after ~written expected =
+    let bytes =
+      Replies.update replies ~before:(kib before) ~after:(kib after)
+        ~written:(kib written)
+    in
+    check int "pending reply bytes" (expected * 1024) bytes
+  in
+  (* A partial flush leaves 8 KiB from the first reply. Adding the second
+     reply brings the total to 40 KiB, below the 64 KiB read threshold. *)
+  record ~before:12 ~after:72 ~written:12 60;
+  record ~before:72 ~after:104 ~written:64 40;
+  (* An independent 32 KiB send separates the second and third replies. *)
+  record ~before:136 ~after:136 ~written:64 40;
+  record ~before:136 ~after:144 ~written:70 42;
+  record ~before:144 ~after:144 ~written:120 8;
+  record ~before:144 ~after:144 ~written:144 0;
+  record ~before:144 ~after:160 ~written:156 4;
+  record ~before:160 ~after:176 ~written:176 0;
+  Deferred.unit
+;;
+
+(* Force the first blit to end at a known byte, independently of Async's
+   default buffer size. Cover every header cut and all four masking offsets. *)
+let direct_writer_buffer_splits () =
+  let module D = Fastws_async__.Connection.Direct in
+  let send role src ~len ~cut kind =
+    Unix.pipe (Info.of_string "split frame")
+    >>= fun (`Reader rd, `Writer wr) ->
+    let writer = Writer.create ~buf_len:cut wr in
+    let contents = Reader.contents (Reader.create rd) in
+    let input, peer = Pipe.create () in
+    let conn =
+      D.create ~src:Logs.default ~role ~max_message_size:100_000
+        (Async_uri.Chunk_reader.of_string_pipe input)
+        writer
+    in
+    (match kind with
+     | `String -> D.send_sub conn Binary src ~pos:2 ~len
+     | `Bytes -> D.send_bytes conn Binary (Bytes.of_string src) ~pos:2 ~len
+     | `Bigstring -> D.send_bigstring conn Binary (Bigstring.of_string src) ~pos:2 ~len);
+    Pipe.close peer;
+    Writer.close writer
+    >>= fun () ->
+    contents
+    >>| fun wire ->
+    match Fastws.Header.parse (Bigstring.of_string wire) with
+    | `Need _ -> fail "incomplete header"
+    | `Ok (h, size) ->
+      if
+        not (h.final && h.rsv = 0 && Fastws.Opcode.equal h.opcode Binary && h.length = len)
+      then fail "wrong split frame header";
+      let payload = Bytes.of_string (String.drop_prefix wire size) in
+      (match role, h.mask with
+       | `Client, Some key -> Fastws.Mask.apply key payload ~offset:0 ~pos:0 ~len
+       | `Server, None -> ()
+       | _ -> fail "wrong split frame mask");
+      if not (String.equal (Bytes.to_string payload) (String.sub src ~pos:2 ~len))
+      then failf "wrong payload for length %d split at %d" len cut
+  in
+  let iter xs ~f = Deferred.List.iter ~how:`Sequential xs ~f in
+  iter [ `Client; `Server ] ~f:(fun role ->
+    iter [ 0; 1; 125; 126; 65_535; 65_536 ] ~f:(fun len ->
+      let src = String.init (len + 3) ~f:(fun i -> Char.of_int_exn (i land 255)) in
+      let header = if len < 126 then 2 else if len < 65_536 then 4 else 10 in
+      let header =
+        match role with
+        | `Client -> header + 4
+        | `Server -> header
+      in
+      iter
+        (List.range 1 (header + 5))
+        ~f:(fun cut -> iter [ `String; `Bytes; `Bigstring ] ~f:(send role src ~len ~cut))))
+  |> within ~sec:15 "split frames"
+;;
+
 let direct_ended_is_forgotten () =
   let known = Stdlib.Weak.create 10 in
   let one i =
@@ -1748,6 +1827,8 @@ let () =
            ; test_case "violations and handler errors" `Quick direct_violations_and_errors
            ; test_case "both sides send at once" `Quick direct_both_sides_send
            ; test_case "waits for its answers" `Quick direct_waits_for_its_answers
+           ; test_case "pending reply bytes" `Quick direct_pending_replies
+           ; test_case "writer buffer splits" `Quick direct_writer_buffer_splits
            ; test_case "ended direct connection is forgotten" `Quick direct_ended_is_forgotten
            ] )
        ; ( "client"
