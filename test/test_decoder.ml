@@ -117,6 +117,9 @@ let messages =
   ; case "masked, to a server" ~role:`Server
       [ frame ~mask:key Text "hello" ]
       [ "Text hello" ]
+  ; case "masked UTF-8 across a 32-byte boundary" ~role:`Server
+      [ frame ~mask:key Text (String.make 31 'a' ^ "\xf4\x8f\xbf\xbf") ]
+      [ "Text " ^ String.make 31 'a' ^ "\xf4\x8f\xbf\xbf" ]
   ; case "a character over two fragments"
       [ frame ~final:false Text "\xe2\x82"; frame Continuation "\xac" ]
       [ "Text \xe2\x82\xac" ]
@@ -150,6 +153,9 @@ let violations =
       [ frame Text "a"; frame Continuation "" ]
       ("Text a" :: bad)
   ; case "invalid UTF-8" [ frame Text "a\xff" ] [ "close 1007" ]
+  ; case "masked UTF-8 surrogate" ~role:`Server
+      [ frame ~mask:key Text (String.make 31 'a' ^ "\xed\xa0\x80") ]
+      [ "close 1007" ]
   ; case "a character cut short" [ frame Text "\xe2\x82" ] [ "close 1007" ]
   ; case "not in binary" [ frame Binary "\xff" ] [ "Binary \xff" ]
   ]

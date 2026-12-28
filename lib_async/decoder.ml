@@ -115,12 +115,33 @@ let[@inline] opcode_of_int = function
   | i -> Opcode.Ctrl i
 ;;
 
+let err_msb =
+  { status = Status.ProtocolError
+  ; reason = "64-bit payload length has most significant bit set"
+  }
+;;
+
+let err_non_minimal =
+  { status = Status.ProtocolError; reason = "non-minimal payload length" }
+;;
+
+let err_masked_from_server =
+  { status = Status.ProtocolError; reason = "masked frame from a server" }
+;;
+
+let err_unmasked_from_client =
+  { status = Status.ProtocolError; reason = "unmasked frame from a client" }
+;;
+
+let err_reserved_bit = { status = Status.ProtocolError; reason = "reserved bit set" }
+let err_too_big = { status = Status.MessageTooBig; reason = "message too big" }
+
 (* RFC 6455, section 5.1: a client masks every frame, a server none. *)
 let check_masking t (h : Header.t) =
   match t.role, h.mask with
   | `Server, Some _ | `Client, None -> Ok ()
-  | `Server, None -> protocol_error "unmasked frame from a client"
-  | `Client, Some _ -> protocol_error "masked frame from a server"
+  | `Server, None -> Error err_unmasked_from_client
+  | `Client, Some _ -> Error err_masked_from_server
 ;;
 
 (* Section 5.2: a reserved bit without a negotiated meaning fails the
@@ -130,7 +151,7 @@ let check_reserved_bits t (h : Header.t) =
   match h.rsv with
   | 0 -> Ok ()
   | rsv when rsv = Header.rsv1 && Option.is_some t.deflate && is_data h.opcode -> Ok ()
-  | _ -> protocol_error "reserved bit set"
+  | _ -> Error err_reserved_bit
 ;;
 
 (* Section 5.5. *)
@@ -138,15 +159,15 @@ let max_control_length = 125
 
 (* Section 5.4: a message's fragments are not mixed with another's, though
    control frames may come between them. *)
-let check_opcode t (h : Header.t) =
-  match h.opcode, t.message with
+let check_opcode ~in_fragment (h : Header.t) =
+  match h.opcode, in_fragment with
   | (Ctrl _ | Nonctrl _), _ -> protocol_error "reserved opcode"
   | (Close | Ping | Pong), _ when not h.final -> protocol_error "fragmented control frame"
   | (Close | Ping | Pong), _ when h.length > max_control_length ->
     protocol_error "control frame too big"
-  | (Close | Ping | Pong), _ | (Text | Binary), None | Continuation, Some _ -> Ok ()
-  | (Text | Binary), Some _ -> protocol_error "new message inside a fragmented one"
-  | Continuation, None -> protocol_error "continuation of no message"
+  | (Close | Ping | Pong), _ | (Text | Binary), false | Continuation, true -> Ok ()
+  | (Text | Binary), true -> protocol_error "new message inside a fragmented one"
+  | Continuation, false -> protocol_error "continuation of no message"
 ;;
 
 (* What a message may take on the wire. The limit is on the message itself: one
@@ -162,24 +183,43 @@ let[@inline] max_wire_size t ~compressed =
   else max + (max / 4) + 64
 ;;
 
-let check_size t (h : Header.t) =
-  let first, filled =
-    match t.message with
-    | Some message -> message.first, message.filled
-    | None -> h, 0
-  in
-  let max = max_wire_size t ~compressed:(is_compressed first) in
-  if h.length > max - filled && not (Opcode.is_control h.opcode)
-  then violation MessageTooBig "message too big"
-  else Ok ()
+let check_message t h ~in_fragment ~first ~filled =
+  match check_opcode ~in_fragment h with
+  | Error _ as e -> e
+  | Ok () ->
+    let max = max_wire_size t ~compressed:(is_compressed first) in
+    if h.length > max - filled && not (Opcode.is_control h.opcode)
+    then Error err_too_big
+    else Ok ()
 ;;
 
-let check_header t h =
+let[@inline always] check_header t ~direct h =
   let open Result.Let_syntax in
   let%bind () = check_masking t h in
   let%bind () = check_reserved_bits t h in
-  let%bind () = check_opcode t h in
-  check_size t h
+  match direct, t.message, t.direct_message with
+  | false, Some m, _ ->
+    check_message t h ~in_fragment:true ~first:m.first ~filled:m.filled
+  | true, _, Some m ->
+    check_message t h ~in_fragment:true ~first:m.d_first ~filled:m.d_filled
+  | _ -> check_message t h ~in_fragment:false ~first:h ~filled:0
+;;
+
+(* Reuse the parser's result on both successful paths. In particular, a
+   continuation needs neither a new header tuple nor a copy of the fragment state. *)
+let[@inline always] parse_checked_header t ~direct buf ~pos ~len =
+  match Header.parse buf ~pos ~len with
+  | `Need _ as need -> need
+  (* RFC 6455, section 5.2: the most significant bit of a 64-bit length MUST be
+     0, and every payload length MUST use the minimal number of bytes. *)
+  | `Ok (_, (10 | 14)) when Char.to_int (Bigstring.get buf (pos + 2)) land 0x80 <> 0 ->
+    `Error err_msb
+  | `Ok ({ length; _ }, (4 | 8)) when length < 126 -> `Error err_non_minimal
+  | `Ok ({ length; _ }, (10 | 14)) when length < 65536 -> `Error err_non_minimal
+  | `Ok (header, _) as parsed ->
+    (match check_header t ~direct header with
+     | Error e -> `Error e
+     | Ok () -> parsed)
 ;;
 
 let no_data = Bytes.create 0
@@ -245,6 +285,12 @@ let append ({ header; into; received } as frame) buf ~pos ~len =
 
 let not_utf8 = violation InconsistentData "text is not valid UTF-8"
 
+let deflate_violation = function
+  | Permessage_deflate.Too_big -> Error err_too_big
+  | Invalid_utf8 -> not_utf8
+  | Corrupt _ -> violation InconsistentData "invalid compressed data"
+;;
+
 let payload { data; filled; _ } =
   if filled = 0
   then ""
@@ -264,9 +310,7 @@ let decompress t deflate message =
       ~max_size:t.max_message_size
       (payload message)
   with
-  | Error Too_big -> violation MessageTooBig "message too big"
-  | Error Invalid_utf8 -> not_utf8
-  | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+  | Error e -> deflate_violation e
   | Ok _ as data -> data
 ;;
 
@@ -323,27 +367,6 @@ let ensure_scratch t len =
 let trim_scratch t =
   if Bigstring.length t.scratch > max_kept_scratch then t.scratch <- empty_bigstring
 ;;
-
-let err_msb =
-  { status = Status.ProtocolError
-  ; reason = "64-bit payload length has most significant bit set"
-  }
-;;
-
-let err_non_minimal =
-  { status = Status.ProtocolError; reason = "non-minimal payload length" }
-;;
-
-let err_masked_from_server =
-  { status = Status.ProtocolError; reason = "masked frame from a server" }
-;;
-
-let err_unmasked_from_client =
-  { status = Status.ProtocolError; reason = "unmasked frame from a client" }
-;;
-
-let err_reserved_bit = { status = Status.ProtocolError; reason = "reserved bit set" }
-let err_too_big = { status = Status.MessageTooBig; reason = "message too big" }
 
 (* Zero-allocation header parse for single-frame unfragmented data frames.
    Returns an immediate int:
@@ -540,9 +563,7 @@ let rec decode t buf ~start ~pos ~stop ~should_stop ~f =
                  ~pos:payload_pos
                  ~len:payload_len
              with
-             | Error Too_big -> violation MessageTooBig "message too big"
-             | Error Invalid_utf8 -> not_utf8
-             | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+             | Error e -> deflate_violation e
              | Ok payload ->
                deliver_fast t ~opcode ~payload ~length:(String.length payload) ~f;
                if should_stop ()
@@ -578,9 +599,7 @@ let rec decode t buf ~start ~pos ~stop ~should_stop ~f =
              in
              trim_scratch t;
              match res with
-             | Error Too_big -> violation MessageTooBig "message too big"
-             | Error Invalid_utf8 -> not_utf8
-             | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+             | Error e -> deflate_violation e
              | Ok payload ->
                deliver_fast t ~opcode ~payload ~length:(String.length payload) ~f;
                if should_stop ()
@@ -593,29 +612,19 @@ let rec decode t buf ~start ~pos ~stop ~should_stop ~f =
        else decode_header t buf ~start ~pos ~stop ~len ~should_stop ~f)
 
 and decode_header t buf ~start ~pos ~stop ~len ~should_stop ~f =
-  match Header.parse buf ~pos ~len with
+  match parse_checked_header t ~direct:false buf ~pos ~len with
+  | `Error e -> Error e
   | `Need n -> Ok (`Consumed (pos - start, `Need n))
-  (* RFC 6455, section 5.2: the most significant bit of a 64-bit length MUST be
-     0, and every payload length MUST use the minimal number of bytes. *)
-  | `Ok (_, (10 | 14)) when Char.to_int (Bigstring.get buf (pos + 2)) land 0x80 <> 0 ->
-    protocol_error "64-bit payload length has most significant bit set"
-  | `Ok ({ length; _ }, (4 | 8)) when length < 126 ->
-    protocol_error "non-minimal payload length"
-  | `Ok ({ length; _ }, (10 | 14)) when length < 65536 ->
-    protocol_error "non-minimal payload length"
   | `Ok (header, size) ->
-    (match check_header t header with
-     | Error _ as e -> e
-     | Ok () ->
-       decode_payload
-         t
-         (open_frame t header)
-         buf
-         ~start
-         ~pos:(pos + size)
-         ~stop
-         ~should_stop
-         ~f)
+    decode_payload
+      t
+      (open_frame t header)
+      buf
+      ~start
+      ~pos:(pos + size)
+      ~stop
+      ~should_stop
+      ~f
 
 and decode_payload t frame buf ~start ~pos ~stop ~should_stop ~f =
   let len = Int.min (stop - pos) (frame.header.length - frame.received) in
@@ -642,37 +651,6 @@ and decode_payload t frame buf ~start ~pos ~stop ~should_stop ~f =
    [on_message] and control frames to [on_control]. Split and fragmented data
    messages accumulate directly into off-heap [t.scratch] so large split frames
    never allocate on the OCaml major heap. *)
-
-let check_opcode_direct t (h : Header.t) =
-  match h.opcode, t.direct_message with
-  | (Ctrl _ | Nonctrl _), _ -> protocol_error "reserved opcode"
-  | (Close | Ping | Pong), _ when not h.final -> protocol_error "fragmented control frame"
-  | (Close | Ping | Pong), _ when h.length > max_control_length ->
-    protocol_error "control frame too big"
-  | (Close | Ping | Pong), _ | (Text | Binary), None | Continuation, Some _ -> Ok ()
-  | (Text | Binary), Some _ -> protocol_error "new message inside a fragmented one"
-  | Continuation, None -> protocol_error "continuation of no message"
-;;
-
-let check_size_direct t (h : Header.t) =
-  let first, filled =
-    match t.direct_message with
-    | Some dm -> dm.d_first, dm.d_filled
-    | None -> h, 0
-  in
-  let max = max_wire_size t ~compressed:(is_compressed first) in
-  if h.length > max - filled && not (Opcode.is_control h.opcode)
-  then violation MessageTooBig "message too big"
-  else Ok ()
-;;
-
-let check_header_direct t h =
-  let open Result.Let_syntax in
-  let%bind () = check_masking t h in
-  let%bind () = check_reserved_bits t h in
-  let%bind () = check_opcode_direct t h in
-  check_size_direct t h
-;;
 
 let open_frame_direct t (header : Header.t) =
   match header.opcode with
@@ -766,9 +744,7 @@ let close_frame_direct t df ~on_message ~on_control =
         in
         trim_scratch t;
         (match res with
-         | Error Too_big -> violation MessageTooBig "message too big"
-         | Error Invalid_utf8 -> not_utf8
-         | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+         | Error e -> deflate_violation e
          | Ok (bs, len) ->
            t.given <- t.given + len;
            on_message opcode bs ~pos:0 ~len;
@@ -916,9 +892,7 @@ let rec decode_direct t buf ~start ~pos ~stop ~should_stop ~on_message ~on_contr
                  ~pos:payload_pos
                  ~len:payload_len
              with
-             | Error Too_big -> violation MessageTooBig "message too big"
-             | Error Invalid_utf8 -> not_utf8
-             | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+             | Error e -> deflate_violation e
              | Ok (out_bs, out_len) ->
                t.given <- t.given + out_len;
                on_message opcode out_bs ~pos:0 ~len:out_len;
@@ -965,9 +939,7 @@ let rec decode_direct t buf ~start ~pos ~stop ~should_stop ~on_message ~on_contr
              in
              trim_scratch t;
              match res with
-             | Error Too_big -> violation MessageTooBig "message too big"
-             | Error Invalid_utf8 -> not_utf8
-             | Error (Corrupt _) -> violation InconsistentData "invalid compressed data"
+             | Error e -> deflate_violation e
              | Ok (out_bs, out_len) ->
                t.given <- t.given + out_len;
                on_message opcode out_bs ~pos:0 ~len:out_len;
@@ -1001,28 +973,20 @@ let rec decode_direct t buf ~start ~pos ~stop ~should_stop ~on_message ~on_contr
            ~on_control)
 
 and decode_header_direct t buf ~start ~pos ~stop ~len ~should_stop ~on_message ~on_control =
-  match Header.parse buf ~pos ~len with
+  match parse_checked_header t ~direct:true buf ~pos ~len with
+  | `Error e -> Error e
   | `Need n -> Ok (`Consumed (pos - start, `Need n))
-  | `Ok (_, (10 | 14)) when Char.to_int (Bigstring.get buf (pos + 2)) land 0x80 <> 0 ->
-    protocol_error "64-bit payload length has most significant bit set"
-  | `Ok ({ length; _ }, (4 | 8)) when length < 126 ->
-    protocol_error "non-minimal payload length"
-  | `Ok ({ length; _ }, (10 | 14)) when length < 65536 ->
-    protocol_error "non-minimal payload length"
   | `Ok (header, size) ->
-    (match check_header_direct t header with
-     | Error _ as e -> e
-     | Ok () ->
-       decode_payload_direct
-         t
-         (open_frame_direct t header)
-         buf
-         ~start
-         ~pos:(pos + size)
-         ~stop
-         ~should_stop
-         ~on_message
-         ~on_control)
+    decode_payload_direct
+      t
+      (open_frame_direct t header)
+      buf
+      ~start
+      ~pos:(pos + size)
+      ~stop
+      ~should_stop
+      ~on_message
+      ~on_control
 
 and decode_payload_direct t df buf ~start ~pos ~stop ~should_stop ~on_message ~on_control =
   match df with
