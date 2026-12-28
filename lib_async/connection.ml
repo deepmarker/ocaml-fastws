@@ -23,7 +23,7 @@ let[@inline] header_size ~masked ~length =
 
 (* The sending side: the socket's writer, reusable masking key pool, and mutable
    single-pass write context so frames are blitted and masked directly into the
-   writer's off-heap Bigstring with zero major-heap allocation. *)
+   writer's off-heap Bigstring without allocating a frame-sized OCaml string. *)
 type sender =
   { src : Logs.src
   ; key_pool : Bytes.t option (** 256-byte pool of masking keys, for a client. *)
@@ -33,6 +33,8 @@ type sender =
   ; mutable close_sent : bool
   ; mutable late_pong : Frame.t option
     (** The answer to the last ping, held back while the peer is not reading. *)
+  ; w_hdr_buf : Bigstring.t
+    (** 14-byte scratch when a frame splits across writer buffers *)
   ; mutable w_opcode : Opcode.t
   ; mutable w_rsv : int
   ; mutable w_final : bool
@@ -58,6 +60,7 @@ let create_sender ~src ~role ~deflate writer =
   ; writer
   ; close_sent = false
   ; late_pong = None
+  ; w_hdr_buf = Bigstring.create 14
   ; w_opcode = Opcode.Text
   ; w_rsv = 0
   ; w_final = true
@@ -132,72 +135,89 @@ let[@inline] blit_frame_header s dst ~pos =
        : int)
 ;;
 
-let blit_frame_string s dst ~pos =
-  blit_frame_header s dst ~pos;
-  let len = s.w_payload_len in
-  if len > 0
-  then (
-    let dst_pos = pos + s.w_hdr_len in
-    match s.key_pool with
-    | None ->
-      Bigstring.From_string.blit
-        ~src:s.w_string
-        ~src_pos:s.w_payload_pos
-        ~dst
-        ~dst_pos
-        ~len
-    | Some pool ->
-      Mask.blit_string_to_bigstring_from_bytes_key
-        ~key:pool
-        ~key_pos:s.w_key_pos
-        ~offset:0
-        ~src:s.w_string
-        ~src_pos:s.w_payload_pos
-        ~dst
-        ~dst_pos
-        ~len)
+(* Specialize the blit at the three Writer callbacks without an indirect
+   function call per slice. *)
+type payload_kind =
+  | String_payload
+  | Bytes_payload
+  | Bigstring_payload
+
+let[@inline always] blit_payload kind s ~offset ~dst ~dst_pos ~len =
+  let src_pos = s.w_payload_pos + offset in
+  match kind, s.key_pool with
+  | String_payload, None ->
+    Bigstringaf.blit_from_string s.w_string ~src_off:src_pos dst ~dst_off:dst_pos ~len
+  | Bytes_payload, None ->
+    Bigstringaf.blit_from_bytes s.w_bytes ~src_off:src_pos dst ~dst_off:dst_pos ~len
+  | Bigstring_payload, None ->
+    Bigstringaf.blit s.w_bigstring ~src_off:src_pos dst ~dst_off:dst_pos ~len
+  | String_payload, Some pool ->
+    Mask.blit_string_to_bigstring_from_bytes_key
+      ~key:pool
+      ~key_pos:s.w_key_pos
+      ~offset
+      ~src:s.w_string
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
+  | Bytes_payload, Some pool ->
+    Mask.blit_bytes_to_bigstring_from_bytes_key
+      ~key:pool
+      ~key_pos:s.w_key_pos
+      ~offset
+      ~src:s.w_bytes
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
+  | Bigstring_payload, Some pool ->
+    Mask.blit_bigstring_to_bigstring_from_bytes_key
+      ~key:pool
+      ~key_pos:s.w_key_pos
+      ~offset
+      ~src:s.w_bigstring
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
 ;;
 
-let blit_frame_bytes s dst ~pos =
-  blit_frame_header s dst ~pos;
-  let len = s.w_payload_len in
-  if len > 0
+(* Blit a slice [src_pos .. src_pos + len) of the virtual frame [header ++ payload].
+   When the frame fits in the writer's current buffer (the common case), writes
+   the whole frame in one pass with zero extra copies. When it straddles a buffer
+   boundary, [Writer] can use the available space before reserving the rest.
+   A large remainder may still need a dedicated Bigstring. *)
+let[@inline always] blit_frame_slice kind s ~src_pos ~dst ~dst_pos ~len =
+  let hdr_len = s.w_hdr_len in
+  if src_pos = 0 && len >= hdr_len
   then (
-    let dst_pos = pos + s.w_hdr_len in
-    match s.key_pool with
-    | None ->
-      Bigstring.From_bytes.blit ~src:s.w_bytes ~src_pos:s.w_payload_pos ~dst ~dst_pos ~len
-    | Some pool ->
-      Mask.blit_bytes_to_bigstring_from_bytes_key
-        ~key:pool
-        ~key_pos:s.w_key_pos
-        ~offset:0
-        ~src:s.w_bytes
-        ~src_pos:s.w_payload_pos
-        ~dst
-        ~dst_pos
-        ~len)
+    blit_frame_header s dst ~pos:dst_pos;
+    if len > hdr_len
+    then
+      blit_payload kind s ~offset:0 ~dst ~dst_pos:(dst_pos + hdr_len) ~len:(len - hdr_len))
+  else if src_pos >= hdr_len
+  then blit_payload kind s ~offset:(src_pos - hdr_len) ~dst ~dst_pos ~len
+  else if len > 0
+  then (
+    blit_frame_header s s.w_hdr_buf ~pos:0;
+    let h_take = Int.min len (hdr_len - src_pos) in
+    Bigstring.blit ~src:s.w_hdr_buf ~src_pos ~dst ~dst_pos ~len:h_take;
+    let rem = len - h_take in
+    if rem > 0
+    then blit_payload kind s ~offset:0 ~dst ~dst_pos:(dst_pos + h_take) ~len:rem)
 ;;
 
-let blit_frame_bigstring s dst ~pos =
-  blit_frame_header s dst ~pos;
-  let len = s.w_payload_len in
-  if len > 0
-  then (
-    let dst_pos = pos + s.w_hdr_len in
-    match s.key_pool with
-    | None ->
-      Bigstring.blit ~src:s.w_bigstring ~src_pos:s.w_payload_pos ~dst ~dst_pos ~len
-    | Some pool ->
-      Mask.blit_bigstring_to_bigstring_from_bytes_key
-        ~key:pool
-        ~key_pos:s.w_key_pos
-        ~offset:0
-        ~src:s.w_bigstring
-        ~src_pos:s.w_payload_pos
-        ~dst
-        ~dst_pos
-        ~len)
+let blit_frame_string ~src:s ~src_pos ~dst ~dst_pos ~len =
+  blit_frame_slice String_payload s ~src_pos ~dst ~dst_pos ~len
+;;
+
+let blit_frame_bytes ~src:s ~src_pos ~dst ~dst_pos ~len =
+  blit_frame_slice Bytes_payload s ~src_pos ~dst ~dst_pos ~len
+;;
+
+let blit_frame_bigstring ~src:s ~src_pos ~dst ~dst_pos ~len =
+  blit_frame_slice Bigstring_payload s ~src_pos ~dst ~dst_pos ~len
 ;;
 
 let[@inline] prepare_header s ~final ~rsv ~opcode ~len =
@@ -219,36 +239,51 @@ let write_raw_string s ~final ~rsv ~opcode payload ~pos ~len =
   prepare_header s ~final ~rsv ~opcode ~len;
   s.w_payload_pos <- pos;
   s.w_string <- payload;
-  Writer.write_gen_whole
-    s.writer
-    s
-    ~blit_to_bigstring:blit_frame_string
-    ~length:write_total_len;
-  s.w_string <- ""
+  match
+    Writer.write_gen
+      s.writer
+      s
+      ~blit_to_bigstring:blit_frame_string
+      ~length:write_total_len
+  with
+  | () -> s.w_string <- ""
+  | exception exn ->
+    s.w_string <- "";
+    raise exn
 ;;
 
 let write_raw_bytes s ~final ~rsv ~opcode payload ~pos ~len =
   prepare_header s ~final ~rsv ~opcode ~len;
   s.w_payload_pos <- pos;
   s.w_bytes <- payload;
-  Writer.write_gen_whole
-    s.writer
-    s
-    ~blit_to_bigstring:blit_frame_bytes
-    ~length:write_total_len;
-  s.w_bytes <- empty_bytes
+  match
+    Writer.write_gen
+      s.writer
+      s
+      ~blit_to_bigstring:blit_frame_bytes
+      ~length:write_total_len
+  with
+  | () -> s.w_bytes <- empty_bytes
+  | exception exn ->
+    s.w_bytes <- empty_bytes;
+    raise exn
 ;;
 
 let write_raw_bigstring s ~final ~rsv ~opcode payload ~pos ~len =
   prepare_header s ~final ~rsv ~opcode ~len;
   s.w_payload_pos <- pos;
   s.w_bigstring <- payload;
-  Writer.write_gen_whole
-    s.writer
-    s
-    ~blit_to_bigstring:blit_frame_bigstring
-    ~length:write_total_len;
-  s.w_bigstring <- empty_bigstring
+  match
+    Writer.write_gen
+      s.writer
+      s
+      ~blit_to_bigstring:blit_frame_bigstring
+      ~length:write_total_len
+  with
+  | () -> s.w_bigstring <- empty_bigstring
+  | exception exn ->
+    s.w_bigstring <- empty_bigstring;
+    raise exn
 ;;
 
 let log_outgoing_frame s ~final ~rsv ~opcode ~payload =
@@ -286,8 +321,8 @@ let send s (frame : Frame.t) =
           ~final:true
           ~rsv:Header.rsv1
           ~opcode
-          ~payload:(Bytes.To_string.sub buf ~pos:0 ~len);
-      write_raw_bytes s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len;
+          ~payload:(Bigstring.To_string.sub buf ~pos:0 ~len);
+      write_raw_bigstring s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len;
       Permessage_deflate.trim deflate
     | _ ->
       let payload = frame.payload in
@@ -835,8 +870,7 @@ module Direct = struct
     ; mutable closing_locally : bool
     ; mutable running : bool
     ; mutable deadline_started : bool
-    ; mutable replies : int (* bytes queued while handling what was read, not known to be out *)
-    ; mutable replies_end : Int63.t (* where the last of them ends in the writer's stream *)
+    ; replies : Pending_replies.t
     ; too_late : unit Ivar.t
     ; over : unit Ivar.t
     ; context : Execution_context.t
@@ -901,8 +935,8 @@ module Direct = struct
             ~final:true
             ~rsv:Header.rsv1
             ~opcode
-            ~payload:(Bytes.To_string.sub buf ~pos:0 ~len:clen);
-        write_raw_bytes s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
+            ~payload:(Bigstring.To_string.sub buf ~pos:0 ~len:clen);
+        write_raw_bigstring s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
         Permessage_deflate.trim deflate
       | None ->
         if is_debug s.src
@@ -935,8 +969,8 @@ module Direct = struct
             ~final:true
             ~rsv:Header.rsv1
             ~opcode
-            ~payload:(Bytes.To_string.sub buf ~pos:0 ~len:clen);
-        write_raw_bytes s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
+            ~payload:(Bigstring.To_string.sub buf ~pos:0 ~len:clen);
+        write_raw_bigstring s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
         Permessage_deflate.trim deflate
       | None ->
         if is_debug s.src
@@ -969,8 +1003,8 @@ module Direct = struct
             ~final:true
             ~rsv:Header.rsv1
             ~opcode
-            ~payload:(Bytes.To_string.sub buf ~pos:0 ~len:clen);
-        write_raw_bytes s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
+            ~payload:(Bigstring.To_string.sub buf ~pos:0 ~len:clen);
+        write_raw_bigstring s ~final:true ~rsv:Header.rsv1 ~opcode buf ~pos:0 ~len:clen;
         Permessage_deflate.trim deflate
       | None ->
         if is_debug s.src
@@ -1101,13 +1135,14 @@ module Direct = struct
             Decoder.clear decoder;
             d_continue
           | Ok (Ok progress) ->
-            if Int63.( >= ) (Writer.bytes_written writer) d.replies_end then d.replies <- 0;
-            let after = Writer.bytes_received writer in
-            if Int63.( > ) after before
-            then (
-              d.replies <- d.replies + Int63.to_int_exn (Int63.( - ) after before);
-              d.replies_end <- after);
-            if d.replies >= max_unsent && is_congested d
+            let pending =
+              Pending_replies.update
+                d.replies
+                ~before
+                ~after:(Writer.bytes_received writer)
+                ~written:(Writer.bytes_written writer)
+            in
+            if pending >= max_unsent && is_congested d
             then
               flushed d
               >>= fun () ->
@@ -1177,8 +1212,7 @@ module Direct = struct
       ; closing_locally = false
       ; running = false
       ; deadline_started = false
-      ; replies = 0
-      ; replies_end = Int63.zero
+      ; replies = Pending_replies.create ()
       ; too_late = Ivar.create ()
       ; over = Ivar.create ()
       ; context = Scheduler.current_execution_context ()
