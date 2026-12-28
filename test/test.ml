@@ -170,17 +170,24 @@ let utf8_of_uchar c =
 
 (* A cut inside a character leaves it neither whole nor invalid. *)
 let every_character () =
+  let bs = Bigstringaf.create 4 in
   let check_cut c b cut =
     let first = feed_utf8 Utf8.start b ~len:cut in
+    let first_bs = Utf8.feed_bigstring Utf8.start bs ~pos:0 ~len:cut in
     let is_between = cut = 0 || cut = Bytes.length b in
+    let len = Bytes.length b - cut in
     if
       Utf8.is_invalid first
+      || Utf8.is_invalid first_bs
       || Utf8.is_complete first <> is_between
+      || Utf8.is_complete first_bs <> is_between
       || not (Utf8.is_complete (feed_utf8 first b ~pos:cut))
+      || not (Utf8.is_complete (Utf8.feed_bigstring first_bs bs ~pos:cut ~len))
     then failf "U+%04X cut at %d" (Uchar.to_int c) cut
   in
   let rec from c =
     let b = utf8_of_uchar c in
+    Bigstringaf.blit_from_bytes b ~src_off:0 bs ~dst_off:0 ~len:(Bytes.length b);
     for cut = 0 to Bytes.length b do
       check_cut c b cut
     done;
@@ -194,18 +201,36 @@ let every_character () =
    can go on if one of [endings] makes it valid for the stdlib. *)
 let every_next_byte () =
   let endings = [ ""; "\x80"; "\x80\x80"; "\x80\x80\x80"; "\xa0\x80"; "\x90\x80\x80" ] in
+  let bs = Bigstringaf.create 7 in
   let check_string s =
     let t = feed_utf8 Utf8.start (Bytes.of_string s) in
+    let len = String.length s in
+    Bigstringaf.blit_from_string s ~src_off:0 bs ~dst_off:1 ~len;
+    let u = Utf8.feed_bigstring Utf8.start bs ~pos:1 ~len in
     let can_go_on = List.exists (fun e -> String.is_valid_utf_8 (s ^ e)) endings in
+    let complete = String.is_valid_utf_8 s in
     if
       Utf8.is_invalid t = can_go_on
-      || Utf8.is_complete t <> String.is_valid_utf_8 s
-      || Utf8.is_valid s <> String.is_valid_utf_8 s
+      || Utf8.is_invalid u = can_go_on
+      || Utf8.is_complete t <> complete
+      || Utf8.is_complete u <> complete
+      || Utf8.is_valid s <> complete
     then failf "%S" s
   in
   let bytes = List.init 256 (fun i -> String.make 1 (Char.chr i)) in
   let beginnings = [ ""; "\xe1\x80"; "\xf1\x80"; "\xf1\x80\x80" ] @ bytes in
-  List.iter (fun s -> List.iter (fun byte -> check_string (s ^ byte)) bytes) beginnings
+  List.iter
+    (fun prefix ->
+       List.iter
+         (fun byte ->
+            let s = prefix ^ byte in
+            check_string s;
+            (* Exercise the same byte in the fast path with all continuations
+               present, including the restricted second bytes of E0/ED/F0/F4. *)
+            check_string (s ^ "\x80");
+            check_string (s ^ "\x80\x80"))
+         bytes)
+    beginnings
 ;;
 
 (* ASCII is skipped many bytes at a time: a byte that is not must be seen
@@ -288,8 +313,11 @@ let mask_no_alloc_and_blits () =
       let dst_bytes = Bytes.make (len + 4) '\xee' in
       Mask.blit_string_to_bytes ~key:key_str ~key_pos:0 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bytes ~dst_pos:2 ~len;
       check string "blit_string_to_bytes" expected (Bytes.sub_string dst_bytes 2 len);
-      Mask.blit_string_to_bytes_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bytes ~dst_pos:2 ~len;
-      check string "blit_string_to_bytes_from_bytes_key" expected (Bytes.sub_string dst_bytes 2 len);
+      Bytes.fill dst_bytes 0 (Bytes.length dst_bytes) '\xee';
+      Mask.blit_string_to_bytes_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset
+        ~src:src_str ~src_pos:2 ~dst:dst_bytes ~dst_pos:2 ~len;
+      check string "string to bytes with bytes key" expected
+        (Bytes.sub_string dst_bytes 2 len);
       let dst_bs = Bigstringaf.create (len + 4) in
       Mask.blit_string_to_bigstring_from_bytes_key ~key:key_bytes ~key_pos:2 ~offset ~src:src_str ~src_pos:2 ~dst:dst_bs ~dst_pos:2 ~len;
       check string "blit_string_to_bigstring_from_bytes_key" expected (Bigstringaf.substring dst_bs ~off:2 ~len);
@@ -316,7 +344,85 @@ let mask_no_alloc_and_blits () =
         check bool "non-ascii detected (bytes)" false a1;
         check bool "non-ascii detected (bs)" false a2)
     done
-  done
+  done;
+  let big_src = Bigstringaf.of_string ~off:0 ~len:256 (String.make 256 'a') in
+  let big_dst = Bigstringaf.create 256 in
+  let before_bs = Gc.minor_words () in
+  for _ = 1 to 10_000 do
+    ignore
+      (Sys.opaque_identity
+         (Mask.blit_bigstring_to_bigstring_check_ascii ~key:key_bs ~key_pos:2 ~offset:0
+            ~src:big_src ~src_pos:0 ~dst:big_dst ~dst_pos:0 ~len:256))
+  done;
+  check bool "blit check_ascii allocates nothing" true
+    (Gc.minor_words () -. before_bs < 10_000.)
+;;
+
+let mask_overlapping_ranges () =
+  let input = String.init 100 (fun i -> Char.chr (i land 0x7f)) in
+  let key = Bigstringaf.of_string ~off:0 ~len:4 "test" in
+  List.iter
+    (fun dst_pos ->
+       let b = Bigstringaf.of_string ~off:0 ~len:100 input in
+       let expected = Bytes.of_string (String.sub input 9 79) in
+       Mask.apply "test" ~offset:3 expected ~pos:0 ~len:79;
+       let ascii =
+         Mask.blit_bigstring_to_bigstring_check_ascii ~key ~key_pos:0 ~offset:3 ~src:b
+           ~src_pos:9 ~dst:b ~dst_pos ~len:79
+       in
+       check bool "ASCII" true ascii;
+       check string "masked" (Bytes.to_string expected)
+         (Bigstringaf.substring b ~off:dst_pos ~len:79);
+       Mask.blit_bigstring_to_bigstring ~key ~key_pos:0 ~offset:3 ~src:b ~src_pos:dst_pos
+         ~dst:b ~dst_pos ~len:79;
+       check string "unmasked" (String.sub input 9 79)
+         (Bigstringaf.substring b ~off:dst_pos ~len:79))
+    [ 0; 8; 9 ]
+;;
+
+let header_blit_bigstring () =
+  let key = Bytes.of_string "XX\x12\x34\x56\x78YY" in
+  let bs = Bigstringaf.create 32 in
+  let bytes = Bytes.create 32 in
+  let check_header length masked =
+    let opcode = Fastws.Opcode.Binary in
+    let mask = if masked then Some (Bytes.sub_string key 2 4) else None in
+    let h = Header.create ~rsv:12 ~final:false ?mask ~length opcode in
+    let expected = Bytes.to_string (Header.to_bytes h) in
+    check char "RSV cannot set FIN" '\x42' expected.[0];
+    let pos = 3 in
+    let n, m =
+      if masked
+      then
+        ( Header.blit_masked_bytes ~opcode ~rsv:12 ~final:false ~length ~key ~key_pos:2
+            bytes ~pos
+        , Header.blit_masked_bigstring ~opcode ~rsv:12 ~final:false ~length ~key
+            ~key_pos:2 bs ~pos )
+      else
+        ( Header.blit_unmasked ~opcode ~rsv:12 ~final:false ~length bytes ~pos
+        , Header.blit_unmasked_bigstring ~opcode ~rsv:12 ~final:false ~length bs ~pos )
+    in
+    check string "bytes" expected (Bytes.sub_string bytes pos n);
+    check string "bigstring" expected (Bigstringaf.substring bs ~off:pos ~len:m)
+  in
+  List.iter
+    (fun length ->
+       check_header length false;
+       check_header length true)
+    [ 0; 125; 126; 65535; 65536; 100_000 ];
+  check_raises "negative length in to_bytes"
+    (Invalid_argument "Header.blit: negative length") (fun () ->
+    ignore (Header.to_bytes (Header.create ~length:(-1) Text)));
+  check_raises "negative length unmasked"
+    (Invalid_argument "Header.blit_unmasked_bigstring: negative length") (fun () ->
+    ignore
+      (Header.blit_unmasked_bigstring ~opcode:Text ~rsv:0 ~final:true ~length:(-1) bs
+         ~pos:0));
+  check_raises "negative length masked"
+    (Invalid_argument "Header.blit_masked_bigstring: negative length") (fun () ->
+    ignore
+      (Header.blit_masked_bigstring ~opcode:Text ~rsv:0 ~final:true ~length:(-1) ~key
+         ~key_pos:2 bs ~pos:0))
 ;;
 
 let utf8 =
@@ -339,6 +445,8 @@ let () =
     ; ( "masking"
       , [ test_case "keys" `Quick masking_keys_are_new
         ; test_case "no alloc and single-pass blits" `Quick mask_no_alloc_and_blits
+        ; test_case "overlapping ranges in one buffer" `Quick mask_overlapping_ranges
+        ; test_case "header blit_bigstring" `Quick header_blit_bigstring
         ] )
     ]
 ;;

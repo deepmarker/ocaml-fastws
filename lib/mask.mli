@@ -6,7 +6,10 @@
 val apply : string -> offset:int -> bytes -> pos:int -> len:int -> unit
 
 (** Single-pass copy and mask/unmask helpers reading the 4-byte masking key
-    directly from an existing buffer without allocating a key string. *)
+    directly from an existing buffer without allocating a key string.
+    Source and destination ranges must be disjoint, including across different
+    [Bigstringaf.sub] views of the same storage. Within the very same buffer,
+    overlap is also supported when [dst_pos <= src_pos]. *)
 
 val blit_string_to_bytes
   :  key:string

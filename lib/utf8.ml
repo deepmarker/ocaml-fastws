@@ -26,9 +26,8 @@ let[@inline] lead = function
   | '\x80' .. '\xc1' | '\xf5' .. '\xff' -> Invalid
 ;;
 
-let[@inline] next t byte =
+let[@inline] continuation t byte =
   match t, byte with
-  | Between_characters, _ -> lead byte
   | One_more, '\x80' .. '\xbf' -> Between_characters
   | Two_more, '\x80' .. '\xbf' -> One_more
   | Three_more, '\x80' .. '\xbf' -> Two_more
@@ -39,190 +38,148 @@ let[@inline] next t byte =
   | _ -> Invalid
 ;;
 
-external get8 : bytes -> int -> int64 = "%caml_bytes_get64u"
-external bs_get8 : Bigstringaf.t -> int -> int64 = "%caml_bigstring_get64u"
+(* Inline the same scan for both buffer types. Keeping the kind known at
+   each call site lets ocamlopt emit direct loads without boxing the words. *)
+type _ kind =
+  | Bytes : bytes kind
+  | Bigstring : Bigstringaf.t kind
 
-let[@inline] is_ascii word = Int64.logand word 0x8080808080808080L = 0L
-let[@inline] is_cont c = Char.code c land 0xc0 = 0x80
+external bytes_get16 : bytes -> int -> int = "%caml_bytes_get16u"
+external bytes_get32 : bytes -> int -> int32 = "%caml_bytes_get32u"
+external bytes_get64 : bytes -> int -> int64 = "%caml_bytes_get64u"
+external bs_get16 : Bigstringaf.t -> int -> int = "%caml_bigstring_get16u"
+external bs_get32 : Bigstringaf.t -> int -> int32 = "%caml_bigstring_get32u"
+external bs_get64 : Bigstringaf.t -> int -> int64 = "%caml_bigstring_get64u"
 
-(* The caller checks the bounds. *)
-let[@inline] is_ascii1 b pos = Bytes.unsafe_get b pos < '\x80'
-let[@inline] is_ascii8 b pos = is_ascii (get8 b pos)
-
-let[@inline] is_ascii32 b pos =
-  is_ascii
-    (Int64.logor
-       (Int64.logor (get8 b pos) (get8 b (pos + 8)))
-       (Int64.logor (get8 b (pos + 16)) (get8 b (pos + 24))))
+(* The caller checks the bounds. All word masks are byte-order independent. *)
+let[@inline] get : type a. a kind -> a -> int -> char =
+  fun kind b i ->
+  match kind with
+  | Bytes -> Bytes.unsafe_get b i
+  | Bigstring -> Bigstringaf.unsafe_get (b : Bigstringaf.t) i
 ;;
 
-(* Where the ASCII that starts at [pos] ends. Called once at least 8 ASCII bytes
-   are known ahead, so isolated ASCII bytes between multibyte characters do not
-   re-probe 32-byte windows. *)
-let skip_ascii b ~pos ~stop =
+let[@inline] word : type a. a kind -> a -> int -> int64 =
+  fun kind b i ->
+  match kind with
+  | Bytes -> bytes_get64 b i
+  | Bigstring -> bs_get64 b i
+;;
+
+let[@inline] is_ascii4 : type a. a kind -> a -> int -> bool =
+  fun kind b i ->
+  let w =
+    match kind with
+    | Bytes -> bytes_get32 b i
+    | Bigstring -> bs_get32 b i
+  in
+  Int32.logand w 0x80808080l = 0l
+;;
+
+let[@inline] is_ascii w = Int64.logand w 0x8080808080808080L = 0L
+
+let[@inline] is_ascii32 kind b i =
+  is_ascii
+    (Int64.logor
+       (Int64.logor (word kind b i) (word kind b (i + 8)))
+       (Int64.logor (word kind b (i + 16)) (word kind b (i + 24))))
+;;
+
+let[@inline] skip_ascii kind b pos stop =
   let at = ref pos in
-  while !at + 32 <= stop && is_ascii32 b !at do
+  let last32 = stop - 32 in
+  let last8 = stop - 8 in
+  while !at <= last32 && is_ascii32 kind b !at do
     at := !at + 32
   done;
-  while !at + 8 <= stop && is_ascii8 b !at do
+  while !at <= last8 && is_ascii (word kind b !at) do
     at := !at + 8
   done;
-  while !at < stop && is_ascii1 b !at do
+  if !at <= stop - 4 && is_ascii4 kind b !at then at := !at + 4;
+  while !at < stop && get kind b !at < '\x80' do
     incr at
   done;
   !at
 ;;
 
-(* Fast loop for the common Between_characters state: skips ASCII in 32/8-byte
-   steps and consumes whole 2-, 3-, and 4-byte characters inline without
-   per-byte state dispatches. *)
-let rec scan_between b ~pos ~stop =
-  if pos = stop
-  then Between_characters
-  else (
-    let c = Bytes.unsafe_get b pos in
-    if c < '\x80'
-    then
-      if pos + 8 <= stop && is_ascii8 b pos
-      then scan_between b ~pos:(skip_ascii b ~pos ~stop) ~stop
-      else scan_between b ~pos:(pos + 1) ~stop
-    else if c >= '\xc2' && c <= '\xdf'
-    then
-      if pos + 1 < stop && is_cont (Bytes.unsafe_get b (pos + 1))
-      then scan_between b ~pos:(pos + 2) ~stop
-      else scan (lead c) b ~pos:(pos + 1) ~stop
-    else if (c >= '\xe1' && c <= '\xec') || (c >= '\xee' && c <= '\xef')
-    then
-      if
-        pos + 2 < stop
-        && is_cont (Bytes.unsafe_get b (pos + 1))
-        && is_cont (Bytes.unsafe_get b (pos + 2))
-      then scan_between b ~pos:(pos + 3) ~stop
-      else scan (lead c) b ~pos:(pos + 1) ~stop
-    else if c = '\xf0'
-    then
-      if
-        pos + 3 < stop
-        &&
-        let c1 = Bytes.unsafe_get b (pos + 1) in
-        c1 >= '\x90'
-        && c1 <= '\xbf'
-        && is_cont (Bytes.unsafe_get b (pos + 2))
-        && is_cont (Bytes.unsafe_get b (pos + 3))
-      then scan_between b ~pos:(pos + 4) ~stop
-      else scan (lead c) b ~pos:(pos + 1) ~stop
-    else if c >= '\xf1' && c <= '\xf3'
-    then
-      if
-        pos + 3 < stop
-        && is_cont (Bytes.unsafe_get b (pos + 1))
-        && is_cont (Bytes.unsafe_get b (pos + 2))
-        && is_cont (Bytes.unsafe_get b (pos + 3))
-      then scan_between b ~pos:(pos + 4) ~stop
-      else scan (lead c) b ~pos:(pos + 1) ~stop
-    else scan (lead c) b ~pos:(pos + 1) ~stop)
+let[@inline] is_cont c = Char.code c land 0xc0 = 0x80
 
-and scan t b ~pos ~stop =
-  if pos = stop
-  then t
-  else (
-    match t with
-    | Invalid -> Invalid
-    | Between_characters -> scan_between b ~pos ~stop
-    | _ -> scan (next t (Bytes.unsafe_get b pos)) b ~pos:(pos + 1) ~stop)
+let[@inline] two_cont : type a. a kind -> a -> int -> bool =
+  fun kind b i ->
+  let w =
+    match kind with
+    | Bytes -> bytes_get16 b i
+    | Bigstring -> bs_get16 b i
+  in
+  w land 0xc0c0 = 0x8080
+;;
+
+let[@inline] valid_three kind b i c =
+  two_cont kind b (i + 1)
+  && (c <> '\xe0' || get kind b (i + 1) >= '\xa0')
+  && (c <> '\xed' || get kind b (i + 1) < '\xa0')
+;;
+
+let[@inline] valid_four kind b i c =
+  let c1 = get kind b (i + 1) in
+  is_cont c1
+  && two_cont kind b (i + 2)
+  && (c <> '\xf0' || c1 >= '\x90')
+  && (c <> '\xf4' || c1 < '\x90')
+;;
+
+let[@inline always] scan kind t b ~pos ~stop =
+  let at = ref pos in
+  let state = ref t in
+  (* Finish any character split across reads before skipping ASCII. *)
+  while !state <> Between_characters && !state <> Invalid && !at < stop do
+    state := continuation !state (get kind b !at);
+    incr at
+  done;
+  if !state = Between_characters && !at < stop
+  then (
+    (* Most messages are entirely ASCII. In mixed text only start another
+       wide scan after seeing four consecutive ASCII bytes. *)
+    if get kind b !at < '\x80' then at := skip_ascii kind b !at stop;
+    let last4 = stop - 4 in
+    let last3 = stop - 3 in
+    let last2 = stop - 2 in
+    while !at < stop do
+      let i = !at in
+      let c = get kind b i in
+      if c < '\x80'
+      then
+        if i <= last4 && is_ascii4 kind b i
+        then at := skip_ascii kind b (i + 4) stop
+        else incr at
+      else if c >= '\xc2' && c <= '\xdf' && i <= last2 && is_cont (get kind b (i + 1))
+      then at := i + 2
+      else if c >= '\xe0' && c <= '\xef' && i <= last3 && valid_three kind b i c
+      then at := i + 3
+      else if c >= '\xf0' && c <= '\xf4' && i <= last4 && valid_four kind b i c
+      then at := i + 4
+      else (
+        (* Invalid or truncated. Only the latter can resume in the next slice. *)
+        state := lead c;
+        incr at;
+        while !at < stop && !state <> Invalid do
+          state := continuation !state (get kind b !at);
+          incr at
+        done;
+        at := stop)
+    done);
+  !state
 ;;
 
 let feed t b ~pos ~len =
   if pos < 0 || len < 0 || len > Bytes.length b - pos then invalid_arg "Utf8.feed";
-  scan t b ~pos ~stop:(pos + len)
-;;
-
-(* Direct Bigstringaf variant for zero-copy validation straight out of reader
-   buffers. *)
-let[@inline] bs_is_ascii1 b pos = Bigstringaf.unsafe_get b pos < '\x80'
-let[@inline] bs_is_ascii8 b pos = is_ascii (bs_get8 b pos)
-
-let[@inline] bs_is_ascii32 b pos =
-  is_ascii
-    (Int64.logor
-       (Int64.logor (bs_get8 b pos) (bs_get8 b (pos + 8)))
-       (Int64.logor (bs_get8 b (pos + 16)) (bs_get8 b (pos + 24))))
-;;
-
-let bs_skip_ascii b ~pos ~stop =
-  let at = ref pos in
-  while !at + 32 <= stop && bs_is_ascii32 b !at do
-    at := !at + 32
-  done;
-  while !at + 8 <= stop && bs_is_ascii8 b !at do
-    at := !at + 8
-  done;
-  while !at < stop && bs_is_ascii1 b !at do
-    incr at
-  done;
-  !at
-;;
-
-let rec bs_scan_between b ~pos ~stop =
-  if pos = stop
-  then Between_characters
-  else (
-    let c = Bigstringaf.unsafe_get b pos in
-    if c < '\x80'
-    then
-      if pos + 8 <= stop && bs_is_ascii8 b pos
-      then bs_scan_between b ~pos:(bs_skip_ascii b ~pos ~stop) ~stop
-      else bs_scan_between b ~pos:(pos + 1) ~stop
-    else if c >= '\xc2' && c <= '\xdf'
-    then
-      if pos + 1 < stop && is_cont (Bigstringaf.unsafe_get b (pos + 1))
-      then bs_scan_between b ~pos:(pos + 2) ~stop
-      else bs_scan (lead c) b ~pos:(pos + 1) ~stop
-    else if (c >= '\xe1' && c <= '\xec') || (c >= '\xee' && c <= '\xef')
-    then
-      if
-        pos + 2 < stop
-        && is_cont (Bigstringaf.unsafe_get b (pos + 1))
-        && is_cont (Bigstringaf.unsafe_get b (pos + 2))
-      then bs_scan_between b ~pos:(pos + 3) ~stop
-      else bs_scan (lead c) b ~pos:(pos + 1) ~stop
-    else if c = '\xf0'
-    then
-      if
-        pos + 3 < stop
-        &&
-        let c1 = Bigstringaf.unsafe_get b (pos + 1) in
-        c1 >= '\x90'
-        && c1 <= '\xbf'
-        && is_cont (Bigstringaf.unsafe_get b (pos + 2))
-        && is_cont (Bigstringaf.unsafe_get b (pos + 3))
-      then bs_scan_between b ~pos:(pos + 4) ~stop
-      else bs_scan (lead c) b ~pos:(pos + 1) ~stop
-    else if c >= '\xf1' && c <= '\xf3'
-    then
-      if
-        pos + 3 < stop
-        && is_cont (Bigstringaf.unsafe_get b (pos + 1))
-        && is_cont (Bigstringaf.unsafe_get b (pos + 2))
-        && is_cont (Bigstringaf.unsafe_get b (pos + 3))
-      then bs_scan_between b ~pos:(pos + 4) ~stop
-      else bs_scan (lead c) b ~pos:(pos + 1) ~stop
-    else bs_scan (lead c) b ~pos:(pos + 1) ~stop)
-
-and bs_scan t b ~pos ~stop =
-  if pos = stop
-  then t
-  else (
-    match t with
-    | Invalid -> Invalid
-    | Between_characters -> bs_scan_between b ~pos ~stop
-    | _ -> bs_scan (next t (Bigstringaf.unsafe_get b pos)) b ~pos:(pos + 1) ~stop)
+  scan Bytes t b ~pos ~stop:(pos + len)
 ;;
 
 let feed_bigstring t b ~pos ~len =
   if pos < 0 || len < 0 || len > Bigstringaf.length b - pos
   then invalid_arg "Utf8.feed_bigstring";
-  bs_scan t b ~pos ~stop:(pos + len)
+  scan Bigstring t b ~pos ~stop:(pos + len)
 ;;
 
 let is_invalid t = t = Invalid
