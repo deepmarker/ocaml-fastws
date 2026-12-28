@@ -97,114 +97,91 @@ let parse ?(pos = 0) ?len buf =
   parse_aux buf pos len
 ;;
 
-let size { length; mask; _ } =
-  let mask_size = if Option.is_some mask then 4 else 0 in
-  if length < 126
-  then 2 + mask_size
-  else if length < 1 lsl 16
-  then 4 + mask_size
-  else 10 + mask_size
+let[@inline] header_length length =
+  if length < 126 then 2 else if length < 1 lsl 16 then 4 else 10
 ;;
 
-let blit { opcode; rsv; final; length; mask } b ~pos =
+let size { length; mask; _ } =
+  let hdr = header_length length in
+  if Option.is_some mask then hdr + 4 else hdr
+;;
+
+let[@inline] first_byte ~opcode ~rsv ~final =
   let fin_bit = if final then 0x80 else 0 in
-  let mask_bit = if Option.is_some mask then 0x80 else 0 in
-  Bytes.set_uint8 b pos (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode);
-  let after_length =
-    if length < 126
-    then (
-      Bytes.set_uint8 b (pos + 1) (mask_bit lor length);
-      pos + 2)
-    else if length < 1 lsl 16
-    then (
-      Bytes.set_uint8 b (pos + 1) (mask_bit lor 126);
-      Bytes.set_uint16_be b (pos + 2) length;
-      pos + 4)
-    else (
-      Bytes.set_uint8 b (pos + 1) (mask_bit lor 127);
-      Bytes.set_int64_be b (pos + 2) (Int64.of_int length);
-      pos + 10)
-  in
-  Option.iter (fun key -> Bytes.blit_string key 0 b after_length 4) mask
+  fin_bit lor ((rsv land 0x7) lsl 4) lor Opcode.to_int opcode
+;;
+
+let[@inline] blit_bytes ~opcode ~rsv ~final ~length ~masked b ~pos =
+  if length < 0 then invalid_arg "Header.blit: negative length";
+  let mask_bit = if masked then 0x80 else 0 in
+  let hdr = header_length length in
+  let size = if masked then hdr + 4 else hdr in
+  if pos < 0 || size > Bytes.length b - pos then invalid_arg "Header.blit";
+  Bytes.set_uint8 b pos (first_byte ~opcode ~rsv ~final);
+  if length < 126
+  then Bytes.set_uint8 b (pos + 1) (mask_bit lor length)
+  else if length < 1 lsl 16
+  then (
+    Bytes.set_uint8 b (pos + 1) (mask_bit lor 126);
+    Bytes.set_uint16_be b (pos + 2) length)
+  else (
+    Bytes.set_uint8 b (pos + 1) (mask_bit lor 127);
+    Bytes.set_int64_be b (pos + 2) (Int64.of_int length));
+  hdr
 ;;
 
 let blit_unmasked ~opcode ~rsv ~final ~length b ~pos =
-  let fin_bit = if final then 0x80 else 0 in
-  Bytes.set_uint8 b pos (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode);
-  if length < 126
-  then (
-    Bytes.set_uint8 b (pos + 1) length;
-    2)
-  else if length < 1 lsl 16
-  then (
-    Bytes.set_uint8 b (pos + 1) 126;
-    Bytes.set_uint16_be b (pos + 2) length;
-    4)
-  else (
-    Bytes.set_uint8 b (pos + 1) 127;
-    Bytes.set_int64_be b (pos + 2) (Int64.of_int length);
-    10)
+  blit_bytes ~opcode ~rsv ~final ~length ~masked:false b ~pos
 ;;
 
 let blit_masked_bytes ~opcode ~rsv ~final ~length ~key ~key_pos b ~pos =
-  let fin_bit = if final then 0x80 else 0 in
-  Bytes.set_uint8 b pos (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode);
-  let hdr =
-    if length < 126
-    then (
-      Bytes.set_uint8 b (pos + 1) (0x80 lor length);
-      2)
-    else if length < 1 lsl 16
-    then (
-      Bytes.set_uint8 b (pos + 1) (0x80 lor 126);
-      Bytes.set_uint16_be b (pos + 2) length;
-      4)
-    else (
-      Bytes.set_uint8 b (pos + 1) (0x80 lor 127);
-      Bytes.set_int64_be b (pos + 2) (Int64.of_int length);
-      10)
-  in
+  if key_pos < 0 || 4 > Bytes.length key - key_pos
+  then invalid_arg "Header.blit_masked_bytes";
+  let hdr = blit_bytes ~opcode ~rsv ~final ~length ~masked:true b ~pos in
   Bytes.blit key key_pos b (pos + hdr) 4;
   hdr + 4
 ;;
 
-let blit_unmasked_bigstring ~opcode ~rsv ~final ~length b ~pos =
-  let hdr = if length < 126 then 2 else if length < 1 lsl 16 then 4 else 10 in
-  if pos < 0 || hdr > Bigstringaf.length b - pos
-  then invalid_arg "Header.blit_unmasked_bigstring";
-  let fin_bit = if final then 0x80 else 0 in
-  Bigstringaf.unsafe_set b pos (Char.unsafe_chr (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode));
+let blit { opcode; rsv; final; length; mask } b ~pos =
+  let hdr = blit_bytes ~opcode ~rsv ~final ~length ~masked:(Option.is_some mask) b ~pos in
+  match mask with
+  | None -> ()
+  | Some key -> Bytes.blit_string key 0 b (pos + hdr) 4
+;;
+
+let[@inline] blit_bigstring ~opcode ~rsv ~final ~length ~masked b ~pos =
+  let mask_bit = if masked then 0x80 else 0 in
+  Bigstringaf.unsafe_set b pos (Char.unsafe_chr (first_byte ~opcode ~rsv ~final));
   if length < 126
-  then (
-    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr length);
-    2)
+  then Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (mask_bit lor length))
   else if length < 1 lsl 16
   then (
-    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr 126);
-    Bigstringaf.unsafe_set_int16_be b (pos + 2) length;
-    4)
+    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (mask_bit lor 126));
+    Bigstringaf.unsafe_set_int16_be b (pos + 2) length)
   else (
-    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr 127);
-    Bigstringaf.unsafe_set_int64_be b (pos + 2) (Int64.of_int length);
-    10)
+    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (mask_bit lor 127));
+    Bigstringaf.unsafe_set_int64_be b (pos + 2) (Int64.of_int length))
+;;
+
+let blit_unmasked_bigstring ~opcode ~rsv ~final ~length b ~pos =
+  if length < 0 then invalid_arg "Header.blit_unmasked_bigstring: negative length";
+  let hdr = header_length length in
+  if pos < 0 || hdr > Bigstringaf.length b - pos
+  then invalid_arg "Header.blit_unmasked_bigstring";
+  blit_bigstring ~opcode ~rsv ~final ~length ~masked:false b ~pos;
+  hdr
 ;;
 
 let blit_masked_bigstring ~opcode ~rsv ~final ~length ~key ~key_pos b ~pos =
-  let hdr = if length < 126 then 2 else if length < 1 lsl 16 then 4 else 10 in
-  if pos < 0 || hdr + 4 > Bigstringaf.length b - pos
-     || key_pos < 0 || 4 > Bytes.length key - key_pos
+  if length < 0 then invalid_arg "Header.blit_masked_bigstring: negative length";
+  let hdr = header_length length in
+  if
+    pos < 0
+    || hdr + 4 > Bigstringaf.length b - pos
+    || key_pos < 0
+    || 4 > Bytes.length key - key_pos
   then invalid_arg "Header.blit_masked_bigstring";
-  let fin_bit = if final then 0x80 else 0 in
-  Bigstringaf.unsafe_set b pos (Char.unsafe_chr (fin_bit lor (rsv lsl 4) lor Opcode.to_int opcode));
-  if length < 126
-  then Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (0x80 lor length))
-  else if length < 1 lsl 16
-  then (
-    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (0x80 lor 126));
-    Bigstringaf.unsafe_set_int16_be b (pos + 2) length)
-  else (
-    Bigstringaf.unsafe_set b (pos + 1) (Char.unsafe_chr (0x80 lor 127));
-    Bigstringaf.unsafe_set_int64_be b (pos + 2) (Int64.of_int length));
+  blit_bigstring ~opcode ~rsv ~final ~length ~masked:true b ~pos;
   Bigstringaf.unsafe_blit_from_bytes key ~src_off:key_pos b ~dst_off:(pos + hdr) ~len:4;
   hdr + 4
 ;;

@@ -27,26 +27,101 @@ let[@inline] key_byte k64 i =
   else Int64.to_int (Int64.shift_right_logical k64 shift) land 0xff
 ;;
 
-let[@inline] mask_bytes_in_place k64 b ~pos ~len =
-  let stop = pos + len in
-  let at = ref pos in
-  while !at + 32 <= stop do
-    let p = !at in
-    bytes_set64 b p (Int64.logxor k64 (bytes_get64 b p));
-    bytes_set64 b (p + 8) (Int64.logxor k64 (bytes_get64 b (p + 8)));
-    bytes_set64 b (p + 16) (Int64.logxor k64 (bytes_get64 b (p + 16)));
-    bytes_set64 b (p + 24) (Int64.logxor k64 (bytes_get64 b (p + 24)));
-    at := p + 32
+(* Keeping buffer kinds known at each call site lets ocamlopt specialize the
+   loads and stores with zero allocation and no int64 boxing. *)
+type _ src =
+  | Src_string : string src
+  | Src_bytes : bytes src
+  | Src_bigstring : Bigstringaf.t src
+
+type _ dst =
+  | Dst_bytes : bytes dst
+  | Dst_bigstring : Bigstringaf.t dst
+
+let[@inline] src_get64 : type a. a src -> a -> int -> int64 =
+  fun kind s i ->
+  match kind with
+  | Src_string -> str_get64 s i
+  | Src_bytes -> bytes_get64 s i
+  | Src_bigstring -> bs_get64 s i
+;;
+
+let[@inline] src_get8 : type a. a src -> a -> int -> int =
+  fun kind s i ->
+  match kind with
+  | Src_string -> Char.code (String.unsafe_get s i)
+  | Src_bytes -> Char.code (Bytes.unsafe_get s i)
+  | Src_bigstring -> Char.code (Bigstringaf.unsafe_get (s : Bigstringaf.t) i)
+;;
+
+let[@inline] dst_set64 : type a. a dst -> a -> int -> int64 -> unit =
+  fun kind d i w ->
+  match kind with
+  | Dst_bytes -> bytes_set64 d i w
+  | Dst_bigstring -> bs_set64 d i w
+;;
+
+let[@inline] dst_set8 : type a. a dst -> a -> int -> int -> unit =
+  fun kind d i b ->
+  match kind with
+  | Dst_bytes -> Bytes.unsafe_set d i (Char.unsafe_chr b)
+  | Dst_bigstring -> Bigstringaf.unsafe_set (d : Bigstringaf.t) i (Char.unsafe_chr b)
+;;
+
+let[@inline always] blit_loop sk dk k64 ~src ~src_pos ~dst ~dst_pos ~len =
+  let i = ref src_pos in
+  let j = ref dst_pos in
+  let stop = src_pos + len in
+  while !i <= stop - 32 do
+    dst_set64 dk dst !j (Int64.logxor k64 (src_get64 sk src !i));
+    dst_set64 dk dst (!j + 8) (Int64.logxor k64 (src_get64 sk src (!i + 8)));
+    dst_set64 dk dst (!j + 16) (Int64.logxor k64 (src_get64 sk src (!i + 16)));
+    dst_set64 dk dst (!j + 24) (Int64.logxor k64 (src_get64 sk src (!i + 24)));
+    i := !i + 32;
+    j := !j + 32
   done;
-  while !at + 8 <= stop do
-    let p = !at in
-    bytes_set64 b p (Int64.logxor k64 (bytes_get64 b p));
-    at := p + 8
+  while !i <= stop - 8 do
+    dst_set64 dk dst !j (Int64.logxor k64 (src_get64 sk src !i));
+    i := !i + 8;
+    j := !j + 8
   done;
-  for p = !at to stop - 1 do
-    let byte = Char.code (Bytes.unsafe_get b p) in
-    Bytes.unsafe_set b p (Char.unsafe_chr (byte lxor key_byte k64 (p - pos)))
+  for o = !i - src_pos to len - 1 do
+    dst_set8 dk dst (dst_pos + o) (src_get8 sk src (src_pos + o) lxor key_byte k64 o)
   done
+;;
+
+let[@inline always] blit_check_ascii_loop sk dk k64 ~src ~src_pos ~dst ~dst_pos ~len =
+  let acc = ref 0L in
+  let i = ref src_pos in
+  let j = ref dst_pos in
+  let stop = src_pos + len in
+  while !i <= stop - 32 do
+    let w0 = Int64.logxor k64 (src_get64 sk src !i) in
+    let w1 = Int64.logxor k64 (src_get64 sk src (!i + 8)) in
+    let w2 = Int64.logxor k64 (src_get64 sk src (!i + 16)) in
+    let w3 = Int64.logxor k64 (src_get64 sk src (!i + 24)) in
+    dst_set64 dk dst !j w0;
+    dst_set64 dk dst (!j + 8) w1;
+    dst_set64 dk dst (!j + 16) w2;
+    dst_set64 dk dst (!j + 24) w3;
+    acc := Int64.logor !acc (Int64.logor (Int64.logor w0 w1) (Int64.logor w2 w3));
+    i := !i + 32;
+    j := !j + 32
+  done;
+  while !i <= stop - 8 do
+    let w = Int64.logxor k64 (src_get64 sk src !i) in
+    dst_set64 dk dst !j w;
+    acc := Int64.logor !acc w;
+    i := !i + 8;
+    j := !j + 8
+  done;
+  let tail = ref 0 in
+  for o = !i - src_pos to len - 1 do
+    let byte = src_get8 sk src (src_pos + o) lxor key_byte k64 o in
+    tail := !tail lor byte;
+    dst_set8 dk dst (dst_pos + o) byte
+  done;
+  Int64.logand !acc 0x8080808080808080L = 0L && !tail < 0x80
 ;;
 
 let apply key ~offset b ~pos ~len =
@@ -55,288 +130,205 @@ let apply key ~offset b ~pos ~len =
   if len > 0
   then (
     let k64 = repeat_key (str_get32 key 0) ~offset in
-    mask_bytes_in_place k64 b ~pos ~len)
-;;
-
-let[@inline] blit_str_to_bytes_k64 k64 ~src ~src_pos ~dst ~dst_pos ~len =
-  let i = ref 0 in
-  while !i + 32 <= len do
-    let o = !i in
-    bytes_set64 dst (dst_pos + o) (Int64.logxor k64 (str_get64 src (src_pos + o)));
-    bytes_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (str_get64 src (src_pos + o + 8)));
-    bytes_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (str_get64 src (src_pos + o + 16)));
-    bytes_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (str_get64 src (src_pos + o + 24)));
-    i := o + 32
-  done;
-  while !i + 8 <= len do
-    let o = !i in
-    bytes_set64 dst (dst_pos + o) (Int64.logxor k64 (str_get64 src (src_pos + o)));
-    i := o + 8
-  done;
-  for o = !i to len - 1 do
-    let byte = Char.code (String.unsafe_get src (src_pos + o)) in
-    Bytes.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-  done
+    blit_loop Src_bytes Dst_bytes k64 ~src:b ~src_pos:pos ~dst:b ~dst_pos:pos ~len)
 ;;
 
 let blit_string_to_bytes ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len =
-  if key_pos < 0 || 4 > String.length key - key_pos then invalid_arg "Mask.blit_string_to_bytes: key";
-  if src_pos < 0 || len < 0 || len > String.length src - src_pos
-     || dst_pos < 0 || len > Bytes.length dst - dst_pos
+  if key_pos < 0 || 4 > String.length key - key_pos
+  then invalid_arg "Mask.blit_string_to_bytes: key";
+  if
+    src_pos < 0
+    || len < 0
+    || len > String.length src - src_pos
+    || dst_pos < 0
+    || len > Bytes.length dst - dst_pos
   then invalid_arg "Mask.blit_string_to_bytes";
   if len > 0
   then (
     let k64 = repeat_key (str_get32 key key_pos) ~offset in
-    blit_str_to_bytes_k64 k64 ~src ~src_pos ~dst ~dst_pos ~len)
+    blit_loop Src_string Dst_bytes k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_string_to_bytes_from_bytes_key
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bytes.length key - key_pos
   then invalid_arg "Mask.blit_string_to_bytes_from_bytes_key: key";
-  if src_pos < 0 || len < 0 || len > String.length src - src_pos
-     || dst_pos < 0 || len > Bytes.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > String.length src - src_pos
+    || dst_pos < 0
+    || len > Bytes.length dst - dst_pos
   then invalid_arg "Mask.blit_string_to_bytes_from_bytes_key";
   if len > 0
   then (
     let k64 = repeat_key (bytes_get32 key key_pos) ~offset in
-    blit_str_to_bytes_k64 k64 ~src ~src_pos ~dst ~dst_pos ~len)
+    blit_loop Src_string Dst_bytes k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_string_to_bigstring_from_bytes_key
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bytes.length key - key_pos
   then invalid_arg "Mask.blit_string_to_bigstring_from_bytes_key: key";
-  if src_pos < 0 || len < 0 || len > String.length src - src_pos
-     || dst_pos < 0 || len > Bigstringaf.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > String.length src - src_pos
+    || dst_pos < 0
+    || len > Bigstringaf.length dst - dst_pos
   then invalid_arg "Mask.blit_string_to_bigstring_from_bytes_key";
   if len > 0
   then (
     let k64 = repeat_key (bytes_get32 key key_pos) ~offset in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (str_get64 src (src_pos + o)));
-      bs_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (str_get64 src (src_pos + o + 8)));
-      bs_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (str_get64 src (src_pos + o + 16)));
-      bs_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (str_get64 src (src_pos + o + 24)));
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (str_get64 src (src_pos + o)));
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (String.unsafe_get src (src_pos + o)) in
-      Bigstringaf.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-    done)
+    blit_loop Src_string Dst_bigstring k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bytes_to_bigstring_from_bytes_key
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bytes.length key - key_pos
   then invalid_arg "Mask.blit_bytes_to_bigstring_from_bytes_key: key";
-  if src_pos < 0 || len < 0 || len > Bytes.length src - src_pos
-     || dst_pos < 0 || len > Bigstringaf.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bytes.length src - src_pos
+    || dst_pos < 0
+    || len > Bigstringaf.length dst - dst_pos
   then invalid_arg "Mask.blit_bytes_to_bigstring_from_bytes_key";
   if len > 0
   then (
     let k64 = repeat_key (bytes_get32 key key_pos) ~offset in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bytes_get64 src (src_pos + o)));
-      bs_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (bytes_get64 src (src_pos + o + 8)));
-      bs_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (bytes_get64 src (src_pos + o + 16)));
-      bs_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (bytes_get64 src (src_pos + o + 24)));
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bytes_get64 src (src_pos + o)));
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bytes.unsafe_get src (src_pos + o)) in
-      Bigstringaf.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-    done)
+    blit_loop Src_bytes Dst_bigstring k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bigstring_to_bigstring_from_bytes_key
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bytes.length key - key_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring_from_bytes_key: key";
-  if src_pos < 0 || len < 0 || len > Bigstringaf.length src - src_pos
-     || dst_pos < 0 || len > Bigstringaf.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bigstringaf.length src - src_pos
+    || dst_pos < 0
+    || len > Bigstringaf.length dst - dst_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring_from_bytes_key";
   if len > 0
   then (
     let k64 = repeat_key (bytes_get32 key key_pos) ~offset in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      bs_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (bs_get64 src (src_pos + o + 8)));
-      bs_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (bs_get64 src (src_pos + o + 16)));
-      bs_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (bs_get64 src (src_pos + o + 24)));
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bigstringaf.unsafe_get src (src_pos + o)) in
-      Bigstringaf.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-    done)
+    blit_loop Src_bigstring Dst_bigstring k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bigstring_to_bytes ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len =
   if key_pos < 0 || 4 > Bigstringaf.length key - key_pos
   then invalid_arg "Mask.blit_bigstring_to_bytes: key";
-  if src_pos < 0 || len < 0 || len > Bigstringaf.length src - src_pos
-     || dst_pos < 0 || len > Bytes.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bigstringaf.length src - src_pos
+    || dst_pos < 0
+    || len > Bytes.length dst - dst_pos
   then invalid_arg "Mask.blit_bigstring_to_bytes";
   if len > 0
   then (
     let k64 = repeat_key (bs_get32 key key_pos) ~offset in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      bytes_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      bytes_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (bs_get64 src (src_pos + o + 8)));
-      bytes_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (bs_get64 src (src_pos + o + 16)));
-      bytes_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (bs_get64 src (src_pos + o + 24)));
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      bytes_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bigstringaf.unsafe_get src (src_pos + o)) in
-      Bytes.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-    done)
+    blit_loop Src_bigstring Dst_bytes k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bigstring_to_bytes_check_ascii
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bigstringaf.length key - key_pos
   then invalid_arg "Mask.blit_bigstring_to_bytes_check_ascii: key";
-  if src_pos < 0 || len < 0 || len > Bigstringaf.length src - src_pos
-     || dst_pos < 0 || len > Bytes.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bigstringaf.length src - src_pos
+    || dst_pos < 0
+    || len > Bytes.length dst - dst_pos
   then invalid_arg "Mask.blit_bigstring_to_bytes_check_ascii";
   if len = 0
   then true
   else (
     let k64 = repeat_key (bs_get32 key key_pos) ~offset in
-    let ascii = ref true in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      let w0 = Int64.logxor k64 (bs_get64 src (src_pos + o)) in
-      let w1 = Int64.logxor k64 (bs_get64 src (src_pos + o + 8)) in
-      let w2 = Int64.logxor k64 (bs_get64 src (src_pos + o + 16)) in
-      let w3 = Int64.logxor k64 (bs_get64 src (src_pos + o + 24)) in
-      bytes_set64 dst (dst_pos + o) w0;
-      bytes_set64 dst (dst_pos + o + 8) w1;
-      bytes_set64 dst (dst_pos + o + 16) w2;
-      bytes_set64 dst (dst_pos + o + 24) w3;
-      let combined = Int64.logor (Int64.logor w0 w1) (Int64.logor w2 w3) in
-      if Int64.logand combined 0x8080808080808080L <> 0L then ascii := false;
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      let w = Int64.logxor k64 (bs_get64 src (src_pos + o)) in
-      bytes_set64 dst (dst_pos + o) w;
-      if Int64.logand w 0x8080808080808080L <> 0L then ascii := false;
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bigstringaf.unsafe_get src (src_pos + o)) lxor key_byte k64 o in
-      if byte >= 0x80 then ascii := false;
-      Bytes.unsafe_set dst (dst_pos + o) (Char.unsafe_chr byte)
-    done;
-    !ascii)
+    blit_check_ascii_loop Src_bigstring Dst_bytes k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bigstring_to_bigstring ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len =
   if key_pos < 0 || 4 > Bigstringaf.length key - key_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring: key";
-  if src_pos < 0 || len < 0 || len > Bigstringaf.length src - src_pos
-     || dst_pos < 0 || len > Bigstringaf.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bigstringaf.length src - src_pos
+    || dst_pos < 0
+    || len > Bigstringaf.length dst - dst_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring";
   if len > 0
   then (
     let k64 = repeat_key (bs_get32 key key_pos) ~offset in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      bs_set64 dst (dst_pos + o + 8) (Int64.logxor k64 (bs_get64 src (src_pos + o + 8)));
-      bs_set64 dst (dst_pos + o + 16) (Int64.logxor k64 (bs_get64 src (src_pos + o + 16)));
-      bs_set64 dst (dst_pos + o + 24) (Int64.logxor k64 (bs_get64 src (src_pos + o + 24)));
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      bs_set64 dst (dst_pos + o) (Int64.logxor k64 (bs_get64 src (src_pos + o)));
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bigstringaf.unsafe_get src (src_pos + o)) in
-      Bigstringaf.unsafe_set dst (dst_pos + o) (Char.unsafe_chr (byte lxor key_byte k64 o))
-    done)
+    blit_loop Src_bigstring Dst_bigstring k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;
 
 let blit_bigstring_to_bigstring_check_ascii
-      ~key ~key_pos ~offset ~src ~src_pos ~dst ~dst_pos ~len
+      ~key
+      ~key_pos
+      ~offset
+      ~src
+      ~src_pos
+      ~dst
+      ~dst_pos
+      ~len
   =
   if key_pos < 0 || 4 > Bigstringaf.length key - key_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring_check_ascii: key";
-  if src_pos < 0 || len < 0 || len > Bigstringaf.length src - src_pos
-     || dst_pos < 0 || len > Bigstringaf.length dst - dst_pos
+  if
+    src_pos < 0
+    || len < 0
+    || len > Bigstringaf.length src - src_pos
+    || dst_pos < 0
+    || len > Bigstringaf.length dst - dst_pos
   then invalid_arg "Mask.blit_bigstring_to_bigstring_check_ascii";
   if len = 0
   then true
   else (
     let k64 = repeat_key (bs_get32 key key_pos) ~offset in
-    let ascii = ref true in
-    let i = ref 0 in
-    while !i + 32 <= len do
-      let o = !i in
-      let w0 = Int64.logxor k64 (bs_get64 src (src_pos + o)) in
-      let w1 = Int64.logxor k64 (bs_get64 src (src_pos + o + 8)) in
-      let w2 = Int64.logxor k64 (bs_get64 src (src_pos + o + 16)) in
-      let w3 = Int64.logxor k64 (bs_get64 src (src_pos + o + 24)) in
-      bs_set64 dst (dst_pos + o) w0;
-      bs_set64 dst (dst_pos + o + 8) w1;
-      bs_set64 dst (dst_pos + o + 16) w2;
-      bs_set64 dst (dst_pos + o + 24) w3;
-      let combined = Int64.logor (Int64.logor w0 w1) (Int64.logor w2 w3) in
-      if Int64.logand combined 0x8080808080808080L <> 0L then ascii := false;
-      i := o + 32
-    done;
-    while !i + 8 <= len do
-      let o = !i in
-      let w = Int64.logxor k64 (bs_get64 src (src_pos + o)) in
-      bs_set64 dst (dst_pos + o) w;
-      if Int64.logand w 0x8080808080808080L <> 0L then ascii := false;
-      i := o + 8
-    done;
-    for o = !i to len - 1 do
-      let byte = Char.code (Bigstringaf.unsafe_get src (src_pos + o)) lxor key_byte k64 o in
-      if byte >= 0x80 then ascii := false;
-      Bigstringaf.unsafe_set dst (dst_pos + o) (Char.unsafe_chr byte)
-    done;
-    !ascii)
+    blit_check_ascii_loop Src_bigstring Dst_bigstring k64 ~src ~src_pos ~dst ~dst_pos ~len)
 ;;

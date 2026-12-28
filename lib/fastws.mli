@@ -108,7 +108,8 @@ module Header : sig
   (** A length that does not fit an [int] is parsed as [max_int]. *)
   val parse : ?pos:int -> ?len:int -> Bigstringaf.t -> parse_result
 
-  (** The header as it goes on the wire. *)
+  (** The header as it goes on the wire. All header writers use the low
+      three bits of [rsv] and reject negative lengths. *)
   val to_bytes : t -> bytes
 
   (** Write an unmasked header into [b] at [pos] and return bytes written (2..10). *)
